@@ -40,6 +40,15 @@ fn names_lengths(image: &[u8], img: &Image<'_>) -> (u64, u64) {
     (section.size - 8, decoded)
 }
 
+fn assert_readers_exceed_limit(img: Image<'static>) {
+    let budget = img.default_budget();
+    let borrowed = img.reader().map(drop).unwrap_err();
+    let owned = img.into_reader(budget).map(drop).unwrap_err();
+    assert!(matches!(borrowed, Error::MetadataLimit { .. }));
+    assert!(matches!(owned, Error::MetadataLimit { .. }));
+    assert_eq!(owned.to_string(), borrowed.to_string());
+}
+
 #[test]
 fn the_default_limit_accepts_ordinary_images() {
     let mut builder = Builder::new(Options::default()).unwrap();
@@ -77,7 +86,7 @@ fn a_declared_decoded_length_over_the_limit_is_refused() {
     assert!(matches!(img.section_data(SectionKind::Names),
         Err(Error::MetadataLimit { section: SectionKind::Names, size, decoded: true, held: 0, limit })
         if size == decoded && limit == stored));
-    assert!(img.reader().is_err());
+    assert_readers_exceed_limit(img);
 }
 
 #[test]
@@ -89,4 +98,5 @@ fn a_stored_section_over_the_limit_is_refused() {
     assert!(matches!(img.section_data(SectionKind::Names),
         Err(Error::MetadataLimit { section: SectionKind::Names, size, decoded: false, held: 0, limit })
         if size == stored && limit == stored - 1));
+    assert_readers_exceed_limit(img);
 }

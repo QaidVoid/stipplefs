@@ -3,8 +3,19 @@
 
 #![cfg(all(feature = "read", feature = "write"))]
 
-use stipplefs::read::Image;
 use stipplefs::write::{Builder, Node, Options};
+
+// #region owned-reader
+use stipplefs::error::Result;
+use stipplefs::read::{Image, Reader};
+
+fn open_buffer(bytes: Vec<u8>) -> Result<Reader<'static>> {
+    let size = bytes.len() as u64;
+    let image = Image::new(bytes, 0, size)?;
+    let budget = image.default_budget();
+    image.into_reader(budget)
+}
+// #endregion owned-reader
 
 /// Build an image, embed it in a larger file, then read one file back out.
 ///
@@ -63,9 +74,7 @@ fn listing_a_directory_is_a_plain_iterator() {
             )
             .unwrap();
     }
-    let image = builder.build().unwrap();
-    let image = Image::new(image.clone(), 0, image.len() as u64).unwrap();
-    let reader = image.reader().unwrap();
+    let reader = open_buffer(builder.build().unwrap()).unwrap();
 
     let dir = reader.resolve(b"dir").unwrap();
     let names: Vec<String> = reader

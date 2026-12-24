@@ -183,9 +183,12 @@ fn malformed(result: Result<impl Sized, Error>) -> &'static str {
     }
 }
 
-fn open(image: &[u8]) -> Result<(), Error> {
-    let img = Image::new(image.to_vec(), 0, image.len() as u64)?;
-    img.reader().map(|_| ())
+fn reader_refusal(image: &[u8]) -> &'static str {
+    let img = Image::new(image.to_vec(), 0, image.len() as u64).unwrap();
+    let budget = img.default_budget();
+    let detail = malformed(img.reader());
+    assert_eq!(malformed(img.into_reader(budget)), detail);
+    detail
 }
 
 #[test]
@@ -203,7 +206,7 @@ fn an_empty_variable_block_is_refused() {
     edit_block_index(&mut image, |b| {
         b[12..16].copy_from_slice(&0u32.to_le_bytes())
     });
-    let detail = malformed(open(&image));
+    let detail = reader_refusal(&image);
     assert!(detail.contains("decodes to nothing"), "{detail}");
 }
 
@@ -215,7 +218,7 @@ fn decoded_lengths_must_add_up_to_the_stream() {
         let length = u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         b[at..at + 4].copy_from_slice(&(length - 1).to_le_bytes());
     });
-    let detail = malformed(open(&image));
+    let detail = reader_refusal(&image);
     assert!(detail.contains("do not add up"), "{detail}");
 }
 

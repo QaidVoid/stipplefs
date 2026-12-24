@@ -31,6 +31,18 @@ By default, a reader accepts up to 256 MiB of decoded metadata in total, includi
 
 Paths are byte strings, because file names on Linux are bytes. `resolve` walks a slash-separated path from the root and returns an inode number, or `None` when nothing is there.
 
+### Keeping a reader
+
+Use `image.reader()` or `image.reader_with_budget(bytes)` while the image is in scope. These readers can borrow raw metadata directly from a mapped file or an in-memory buffer.
+
+Use `image.into_reader(budget)` to return a reader from a function, store it in a struct or move it to another thread. It consumes the image and copies any metadata it would otherwise borrow. The same metadata limit applies. Stored blocks can still be read directly from a mapping or buffer. Dropping the reader releases the source, metadata and cache. If construction fails, the source is released then.
+
+The image needs a source that borrows nothing or only `'static` data, such as a file, a mapping, a `Vec<u8>` or the bytes of `include_bytes!`. An image over a slice with a shorter lifetime has only borrowing readers.
+
+`open_buffer` takes a buffer and returns a reader with the default cache budget:
+
+<<< ../../tests/example.rs#owned-reader
+
 ### Reading part of a file
 
 `read_all` suits small files. For anything large, read the range you need into your own buffer:

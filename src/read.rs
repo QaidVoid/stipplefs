@@ -1,5 +1,6 @@
 //! Opening an image and validating its structure.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
@@ -197,7 +198,7 @@ pub const DEFAULT_METADATA_LIMIT: u64 = 256 << 20;
 
 /// An opened image, validated as far as its superblock.
 pub struct Image<'a> {
-    region: Region<'a>,
+    region: Arc<Region<'a>>,
     superblock: Superblock,
     metadata_limit: u64,
 }
@@ -215,7 +216,7 @@ impl<'a> Image<'a> {
         region.read_at(0, &mut raw)?;
         let superblock = parse_superblock(&raw, region.size())?;
         Ok(Image {
-            region,
+            region: Arc::new(region),
             superblock,
             metadata_limit: DEFAULT_METADATA_LIMIT,
         })
@@ -690,13 +691,32 @@ const RUN_SLOTS: usize = 64;
 /// Contiguous reads before a run counts as sequential.
 const RUN_THRESHOLD: u32 = 4;
 
-/// A borrowing view over an image's metadata, built once and reused.
+/// The region a reader fetches from. Borrowing and owning are kept apart so
+/// that a borrowing reader never runs the source's destructor, which would
+/// make the compiler hold the image until the reader is dropped.
+enum Held<'i> {
+    Borrowed(&'i Region<'i>),
+    Owned(Arc<Region<'static>>),
+}
+
+impl<'i> std::ops::Deref for Held<'i> {
+    type Target = Region<'i>;
+
+    fn deref(&self) -> &Region<'i> {
+        match self {
+            Held::Borrowed(region) => region,
+            Held::Owned(region) => region,
+        }
+    }
+}
+
+/// A view over an image's metadata, built once and reused.
 ///
 /// Every section is verified when the reader is created, so later reads do
 /// not re-check digests.
 pub struct Reader<'i> {
     superblock: Superblock,
-    region: &'i Region<'i>,
+    region: Held<'i>,
     inodes: SectionData<'i>,
     tiling_verified: Box<[AtomicU64]>,
     extents: SectionData<'i>,
@@ -1404,7 +1424,6 @@ impl<'i> Reader<'i> {
 
     /// Fetch, verify and decode one block's stored bytes.
     fn decode(&self, e: BlockEntry) -> Result<Vec<u8>> {
-        let region = self.region;
         // The digest sits immediately after the block, so one call fetches
         // both. Reading it separately doubled the calls into the source.
         let mut raw = vec![0u8; buffer_size(u64::from(e.stored_length) + 8)?];
@@ -1412,7 +1431,7 @@ impl<'i> Reader<'i> {
         self.note_n(|m| &m.source_bytes, raw.len() as u64);
         self.phase(
             |m| &m.source_ns,
-            || region.read_at(e.image_offset, &mut raw),
+            || self.region.read_at(e.image_offset, &mut raw),
         )?;
         let (stored, tail) = raw.split_at(e.stored_length as usize);
         self.check_block(&e, stored, tail)?;
@@ -1549,12 +1568,21 @@ impl<'a> Image<'a> {
     /// Verifies every metadata section once, so later reads do not re-check
     /// digests.
     pub fn reader_with_budget(&self, budget: usize) -> Result<Reader<'_>> {
+        self.build_reader(budget, Held::Borrowed(&self.region), std::convert::identity)
+    }
+
+    fn build_reader<'image, 'reader>(
+        &'image self,
+        budget: usize,
+        region: Held<'reader>,
+        retain: impl Fn(SectionData<'image>) -> SectionData<'reader>,
+    ) -> Result<Reader<'reader>> {
         crate::cache::check_budget(budget, self.superblock.block_size as usize)?;
         let mut held = 0;
         let mut load = |kind| -> Result<SectionData<'_>> {
             let section = self.load_section(kind, held)?;
             held += section.len() as u64;
-            Ok(section)
+            Ok(retain(section))
         };
         let inodes = load(SectionKind::Inodes)?;
         let widths = parse_inode_widths(&inodes, self.superblock.inode_count)?;
@@ -1569,12 +1597,12 @@ impl<'a> Image<'a> {
         let dirents = load(SectionKind::Dirents)?;
         let names = load(SectionKind::Names)?;
         let blocks = self.parse_block_index(load(SectionKind::Blocks)?)?;
-        let dictionary = load(SectionKind::Dictionaries)?;
+        let dictionary = self.load_section(SectionKind::Dictionaries, held)?;
         #[cfg(not(feature = "zstd"))]
         drop(dictionary);
         Ok(Reader {
             superblock: self.superblock,
-            region: &self.region,
+            region,
             attrs,
             xattrs,
             widths,
@@ -1609,6 +1637,25 @@ impl<'a> Image<'a> {
                     )?)
                 }
             },
+        })
+    }
+}
+
+impl Image<'static> {
+    /// Consume the image and build a reader that owns its source, metadata
+    /// and cache, so that a program can keep and move the reader alone.
+    ///
+    /// Raw metadata lent by a mapping or buffer is copied once. Use
+    /// [`Image::default_budget`] for the usual decoded-block cache size.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Image::reader_with_budget`]. On error the
+    /// image and its source are dropped.
+    pub fn into_reader(self, budget: usize) -> Result<Reader<'static>> {
+        let region = Held::Owned(Arc::clone(&self.region));
+        self.build_reader(budget, region, |section| {
+            SectionData::Owned(section.into_owned())
         })
     }
 }
@@ -1966,7 +2013,7 @@ mod image_tests {
     }
 
     #[cfg(feature = "fs")]
-    fn check_file_sources(file: std::fs::File, check: impl Fn(Image<'_>)) {
+    fn check_file_sources(file: std::fs::File, mut check: impl FnMut(Image<'static>)) {
         let size = file.metadata().unwrap().len();
         #[cfg(feature = "mmap")]
         {
@@ -1978,9 +2025,211 @@ mod image_tests {
         check(Image::new(source, 0, size).unwrap());
     }
 
+    struct CountedSource {
+        bytes: Vec<u8>,
+        drops: Arc<AtomicU64>,
+    }
+
+    impl ByteSource for CountedSource {
+        fn size(&self) -> u64 {
+            self.bytes.size()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.bytes.read_at(offset, buf)
+        }
+    }
+
+    impl Drop for CountedSource {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn counted_image(bytes: &[u8], drops: &Arc<AtomicU64>) -> Image<'static> {
+        let source = CountedSource {
+            bytes: bytes.to_vec(),
+            drops: Arc::clone(drops),
+        };
+        Image::new(source, 0, bytes.len() as u64).unwrap()
+    }
+
+    #[test]
+    fn dropping_an_owned_reader_releases_each_source_once() {
+        let bytes = super::read_tests::fs().build();
+        let drops = Arc::new(AtomicU64::new(0));
+        for opened in 0..1000 {
+            let image = counted_image(&bytes, &drops);
+            let budget = image.default_budget();
+            let reader = image.into_reader(budget).unwrap();
+            assert_eq!(reader.read_all(1).unwrap().len(), 100);
+            assert_eq!(drops.load(Ordering::Relaxed), opened);
+            drop(reader);
+            assert_eq!(drops.load(Ordering::Relaxed), opened + 1);
+        }
+    }
+
+    #[test]
+    fn an_image_can_be_moved_once_its_reader_is_no_longer_used() {
+        fn opened_root(image: Image<'static>) -> (Image<'static>, u32) {
+            let reader = image.reader().unwrap();
+            let root = reader.root();
+            (image, root)
+        }
+        let bytes = super::read_tests::fs().build();
+        let size = bytes.len() as u64;
+        let (image, root) = opened_root(Image::new(bytes, 0, size).unwrap());
+        assert_eq!(image.reader().unwrap().entries(root).count(), 3);
+    }
+
+    #[test]
+    fn an_owned_reader_releases_its_source_after_a_checksum_error() {
+        let mut bytes = super::tests_support::Builder::default()
+            .section(SectionKind::Names, b"name".to_vec())
+            .build();
+        bytes[4096] ^= 1;
+        let drops = Arc::new(AtomicU64::new(0));
+        let image = counted_image(&bytes, &drops);
+        let budget = image.default_budget();
+        assert!(matches!(
+            image.into_reader(budget),
+            Err(Error::ChecksumMismatch {
+                what: "metadata section"
+            })
+        ));
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn an_owned_reader_releases_its_source_after_a_metadata_limit_error() {
+        let bytes = super::tests_support::Builder::default()
+            .section(SectionKind::Names, b"name".to_vec())
+            .build();
+        let drops = Arc::new(AtomicU64::new(0));
+        let mut image = counted_image(&bytes, &drops);
+        image.set_metadata_limit(3);
+        let budget = image.default_budget();
+        assert!(matches!(
+            image.into_reader(budget),
+            Err(Error::MetadataLimit {
+                section: SectionKind::Names,
+                ..
+            })
+        ));
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(all(feature = "write", feature = "dict"))]
+    #[test]
+    fn owned_readers_serve_the_packed_tree_on_another_thread() {
+        use crate::write::{Builder, Node, Options};
+
+        fn open_images(bytes: &[u8]) -> Vec<Image<'static>> {
+            let mut images = Vec::new();
+            #[cfg(feature = "fs")]
+            check_file_sources(section_file(bytes), |image| images.push(image));
+            images.push(Image::new(bytes.to_vec(), 0, bytes.len() as u64).unwrap());
+            images
+        }
+
+        fn open_readers(bytes: &[u8]) -> Vec<Reader<'static>> {
+            open_images(bytes)
+                .into_iter()
+                .map(|image| {
+                    let budget = image.default_budget();
+                    image.into_reader(budget).unwrap()
+                })
+                .collect()
+        }
+
+        for compressed in [false, true] {
+            let mut builder = Builder::new(Options {
+                block_size: 4096,
+                chunk_average: 4096,
+                level: 1,
+                compress_metadata: compressed,
+                dictionary_size: if compressed { 4096 } else { 0 },
+                codecs: if compressed {
+                    Codec::Stored.bit() | Codec::ZstdDict.bit()
+                } else {
+                    Codec::Stored.bit()
+                },
+                ..Options::default()
+            })
+            .unwrap();
+            let mut files = Vec::new();
+            for i in 0..32 {
+                let name = format!("file{i:02}");
+                let content = name.repeat(680).into_bytes();
+                builder
+                    .insert(
+                        name.as_bytes(),
+                        Node::File {
+                            content: content.clone(),
+                            mode: 0o644,
+                            uid: 12,
+                            gid: 34,
+                            link_group: None,
+                        },
+                    )
+                    .unwrap();
+                builder.set_xattrs(
+                    name.as_bytes(),
+                    vec![(b"user.label".to_vec(), name.as_bytes().to_vec())],
+                );
+                files.push((name, content));
+            }
+            let bytes = builder.build().unwrap();
+            let readers = open_readers(&bytes);
+            std::thread::spawn(move || {
+                for (image, owned) in open_images(&bytes).into_iter().zip(readers) {
+                    let borrowed = image.reader().unwrap();
+                    assert_eq!(
+                        image.superblock().flags & FLAG_COMPRESSED_METADATA != 0,
+                        compressed
+                    );
+                    assert_eq!(
+                        image.superblock().codec_mask & Codec::ZstdDict.bit() != 0,
+                        compressed
+                    );
+                    assert_eq!(
+                        !image
+                            .superblock()
+                            .section(SectionKind::Dictionaries)
+                            .is_absent(),
+                        compressed
+                    );
+                    assert_eq!(owned.superblock(), borrowed.superblock());
+                    for ino in 0..owned.superblock().inode_count {
+                        assert_eq!(owned.inode(ino).unwrap(), borrowed.inode(ino).unwrap());
+                        assert_eq!(owned.xattrs(ino).unwrap(), borrowed.xattrs(ino).unwrap());
+                    }
+                    let entries: Vec<_> = owned.entries(owned.root()).collect();
+                    assert_eq!(
+                        entries,
+                        borrowed.entries(borrowed.root()).collect::<Vec<_>>()
+                    );
+                    assert_eq!(entries.len(), files.len());
+                    for ((name, ino), (packed_name, content)) in entries.into_iter().zip(&files) {
+                        assert_eq!(name, packed_name.as_bytes());
+                        assert_eq!(
+                            owned.xattrs(ino).unwrap(),
+                            [(b"user.label".as_slice(), name)]
+                        );
+                        let got = owned.read_all(ino).unwrap();
+                        assert_eq!(&got, content);
+                        assert_eq!(got, borrowed.read_all(ino).unwrap());
+                    }
+                }
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
     #[cfg(feature = "zstd")]
-    fn check_sources(bytes: &[u8], check: impl Fn(Image<'_>)) {
-        check(Image::new(bytes, 0, bytes.len() as u64).unwrap());
+    fn check_sources(bytes: &[u8], check: impl Fn(Image<'static>)) {
+        check(Image::new(bytes.to_vec(), 0, bytes.len() as u64).unwrap());
         #[cfg(feature = "fs")]
         check_file_sources(section_file(bytes), check);
     }
@@ -2000,9 +2249,11 @@ mod image_tests {
         let file = section_file(&bytes);
         file.set_len(length).unwrap();
         check_file_sources(file, |img| {
+            let budget = img.default_budget();
             for result in [
                 img.section_data(SectionKind::Dictionaries).map(drop),
                 img.reader().map(drop),
+                img.into_reader(budget).map(drop),
             ] {
                 assert!(
                     matches!(result, Err(Error::MetadataLimit { section: SectionKind::Dictionaries,
@@ -2024,9 +2275,11 @@ mod image_tests {
                 .flags(FLAG_COMPRESSED_METADATA)
                 .build();
             check_sources(&bytes, |img| {
+                let budget = img.default_budget();
                 for result in [
                     img.section_data(SectionKind::Names).map(drop),
                     img.reader().map(drop),
+                    img.into_reader(budget).map(drop),
                 ] {
                     let err = result.unwrap_err();
                     assert!(
@@ -2063,18 +2316,24 @@ mod image_tests {
                 builder.compressed_section(last, &data)
             }
             .build();
+            let total = 3 * MIB as u64;
             check_sources(&bytes, |mut img| {
-                let total = 3 * MIB as u64;
                 img.set_metadata_limit(total - 1);
                 assert!(img.section_data(last).is_ok());
-                assert!(
-                    matches!(img.reader(), Err(Error::MetadataLimit { section, size, decoded, held, limit })
+                for result in super::tests_support::reader_results(img) {
+                    assert!(
+                        matches!(result, Err(Error::MetadataLimit { section, size, decoded, held, limit })
                     if section == last && size == MIB as u64 && decoded == last.is_compressible()
                     && held == 2 * MIB as u64 && limit == total - 1),
-                    "the final section must exceed the remaining limit"
-                );
+                        "the final section must exceed the remaining limit"
+                    );
+                }
+            });
+            check_sources(&bytes, |mut img| {
                 img.set_metadata_limit(total);
-                img.reader().unwrap();
+                for result in super::tests_support::reader_results(img) {
+                    result.unwrap();
+                }
             });
         }
     }
@@ -2110,6 +2369,14 @@ mod image_tests {
 mod tests_support {
     use super::*;
     use crate::format::VERSION_MINOR;
+
+    pub(super) fn reader_results(image: Image<'static>) -> [Result<()>; 2] {
+        let budget = image.default_budget();
+        [
+            image.reader().map(drop),
+            image.into_reader(budget).map(drop),
+        ]
+    }
 
     pub fn seal(bytes: &mut [u8]) {
         let checksum = digest(&bytes[..Superblock::CHECKSUM_OFFSET]);
@@ -2515,7 +2782,7 @@ mod tests_support {
 
 #[cfg(test)]
 mod section_tests {
-    use super::tests_support::{Builder, block_entry};
+    use super::tests_support::{Builder, block_entry, reader_results};
     use super::*;
 
     fn one_block_image() -> Vec<u8> {
@@ -2565,8 +2832,15 @@ mod section_tests {
             .block_count(1)
             .with_data(vec![0; 17])
             .build();
-            let image = Image::new(bytes.as_slice(), 0, bytes.len() as u64).unwrap();
-            assert!(matches!(image.reader(), Err(Error::Malformed { .. })));
+            let image = Image::new(bytes.clone(), 0, bytes.len() as u64).unwrap();
+            for result in reader_results(image) {
+                assert!(matches!(
+                    result,
+                    Err(Error::Malformed {
+                        detail: "a block's stored length exceeds its decoded length"
+                    })
+                ));
+            }
         }
     }
 
@@ -2606,11 +2880,15 @@ mod section_tests {
                     .with_data(data);
             }
             let bytes = builder.build();
-            let image = Image::new(bytes.as_slice(), 0, bytes.len() as u64).unwrap();
-            match image.reader() {
-                Ok(_) => assert!(valid),
-                Err(Error::Malformed { .. }) => assert!(!valid),
-                Err(other) => panic!("{other}"),
+            let image = Image::new(bytes.clone(), 0, bytes.len() as u64).unwrap();
+            let [borrowed, owned] = reader_results(image);
+            match (borrowed, owned) {
+                (Ok(()), Ok(())) => assert!(valid),
+                (Err(Error::Malformed { detail: a }), Err(Error::Malformed { detail: b })) => {
+                    assert!(!valid);
+                    assert_eq!(a, b);
+                }
+                other => panic!("unexpected reader results: {other:?}"),
             }
         }
     }
@@ -2672,6 +2950,9 @@ mod section_tests {
         .build();
         let opened = Image::new(image.clone(), 0, image.len() as u64).unwrap();
         assert!(matches!(opened.block_index(), Err(Error::Malformed { .. })));
+        for result in reader_results(opened) {
+            assert!(matches!(result, Err(Error::Malformed { .. })));
+        }
     }
 
     #[test]
@@ -2688,6 +2969,9 @@ mod section_tests {
         .build();
         let opened = Image::new(image.clone(), 0, image.len() as u64).unwrap();
         assert!(matches!(opened.block_index(), Err(Error::Malformed { .. })));
+        for result in reader_results(opened) {
+            assert!(matches!(result, Err(Error::Malformed { .. })));
+        }
     }
 
     #[cfg(not(feature = "zstd"))]
@@ -3577,11 +3861,15 @@ mod read_tests {
         let mut bytes = f.build();
         bytes[40..44].copy_from_slice(&count.to_le_bytes());
         super::tests_support::seal(&mut bytes);
-        let img = Image::new(bytes.as_slice(), 0, bytes.len() as u64).unwrap();
-        assert!(
-            matches!(img.reader(), Err(Error::Malformed { .. })),
-            "reader accepted a count of {count} over ten extents"
-        );
+        let img = Image::new(bytes.clone(), 0, bytes.len() as u64).unwrap();
+        for result in super::tests_support::reader_results(img) {
+            assert!(matches!(
+                result,
+                Err(Error::Malformed {
+                    detail: "extent section is shorter than extent_count requires"
+                })
+            ));
+        }
     }
 
     #[test]
@@ -3983,8 +4271,15 @@ mod dictionary_tests {
         dictionary.resize(256, 0xff);
         f.dictionary = Some(dictionary);
         let bytes = f.build();
-        let img = Image::new(bytes.as_slice(), 0, bytes.len() as u64).unwrap();
-        assert!(matches!(img.reader(), Err(Error::Malformed { .. })));
+        let img = Image::new(bytes.clone(), 0, bytes.len() as u64).unwrap();
+        for result in super::tests_support::reader_results(img) {
+            assert!(matches!(
+                result,
+                Err(Error::Malformed {
+                    detail: "zstd cannot load the image dictionary"
+                })
+            ));
+        }
     }
 
     #[test]
@@ -4005,10 +4300,14 @@ mod dictionary_tests {
         image[Superblock::CHECKSUM_OFFSET..SUPERBLOCK_SIZE].copy_from_slice(&sb);
 
         let img = Image::new(image.clone(), 0, image.len() as u64).unwrap();
-        assert!(
-            img.reader().is_err(),
-            "an image using the dictionary codec without a dictionary must be rejected"
-        );
+        for result in super::tests_support::reader_results(img) {
+            assert!(matches!(
+                result,
+                Err(Error::Malformed {
+                    detail: "codec_mask names a dictionary codec but no dictionary is present"
+                })
+            ));
+        }
     }
 }
 

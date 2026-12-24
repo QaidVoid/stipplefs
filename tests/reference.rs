@@ -83,6 +83,10 @@ impl Reference {
 
         let variable = flags & 2 != 0;
         let entry_size = if variable { 28 } else { 20 };
+        for i in 0..u32at(&image, 44) as usize {
+            let at = i * entry_size;
+            assert!(u32at(&sections[4], at + 8) <= u32at(&sections[4], at + 12));
+        }
         let starts = variable.then(|| {
             let blocks = &sections[4];
             let mut at = 0u64;
@@ -229,6 +233,16 @@ impl Reference {
     /// Read a whole file one byte at a time, resolving each byte from scratch.
     fn read_file(&self, ino: u32) -> Vec<u8> {
         let (size, payload, extent_count, ..) = self.inode(ino);
+        if extent_count == 1 {
+            assert!(payload.checked_add(size).unwrap() <= self.stream_length);
+        } else {
+            for k in 0..extent_count {
+                let at = usize::try_from(payload + u64::from(k)).unwrap() * 24;
+                let extents = self.section(3);
+                let length = u64::from(u32at(extents, at + 16));
+                assert!(u64at(extents, at).checked_add(length).unwrap() <= self.stream_length);
+            }
+        }
         let mut out = Vec::with_capacity(size as usize);
         for file_offset in 0..size {
             let stream_offset = if extent_count == 1 {

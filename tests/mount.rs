@@ -471,6 +471,73 @@ fn noise(n: usize, seed: u64) -> Vec<u8> {
 }
 
 #[test]
+fn a_file_with_a_gap_fails_to_read_after_warming() {
+    use std::os::unix::fs::FileExt;
+    use stipplefs::format::SectionKind;
+
+    if !fuse_available() {
+        eprintln!("skipping gap: /dev/fuse or fusermount3 is unavailable");
+        return;
+    }
+    let dir = scratch("gap");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let first = noise(70_001, 1);
+    let mixed = [noise(5_000, 4), first.clone(), noise(3_333, 5)].concat();
+    std::fs::write(src.join("first"), &first).unwrap();
+    std::fs::write(src.join("mixed"), mixed).unwrap();
+    std::fs::write(src.join("hello.txt"), b"mount is up").unwrap();
+    let image = dir.join("image.stipple");
+    let built = Command::new(MK)
+        .args([&src, &image])
+        .args(["--chunk-size", "4096", "--no-compress-metadata"])
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let mut bytes = std::fs::read(&image).unwrap();
+    let opened = stipplefs::read::Image::new(bytes.as_slice(), 0, bytes.len() as u64).unwrap();
+    let reader = opened.reader().unwrap();
+    let ino = reader.resolve(b"mixed").unwrap();
+    assert!(reader.inode(ino).unwrap().extent_count > 1);
+    let second = reader.inode(ino).unwrap().payload as usize + 1;
+    let section = opened.superblock().section(SectionKind::Extents);
+    let start = section.offset as usize;
+    let end = start + section.size as usize - 8;
+    drop(reader);
+    drop(opened);
+    bytes[start + second * 24 + 8] ^= 1;
+    let digest = twox_hash::XxHash3_64::oneshot(&bytes[start..end]);
+    bytes[end..end + 8].copy_from_slice(&digest.to_le_bytes());
+    std::fs::write(&image, &bytes).unwrap();
+    let patched = stipplefs::read::Image::new(bytes.as_slice(), 0, bytes.len() as u64).unwrap();
+    assert!(patched.reader().is_ok(), "the image itself must still open");
+
+    let point = dir.join("mnt");
+    let args = ["--warm-workers", "2", "--warm-start", "1000"];
+    let Some(mounted) = mount_image_with(&image, &point, &args) else {
+        eprintln!("skipping: could not mount");
+        return;
+    };
+    std::thread::sleep(Duration::from_millis(500));
+
+    for _ in 0..2 {
+        assert_eq!(std::fs::read(point.join("first")).unwrap(), first);
+        let mixed = std::fs::File::open(point.join("mixed")).unwrap();
+        for at in (0..mixed.metadata().unwrap().len()).step_by(4096) {
+            let refused = mixed.read_at(&mut [0; 4096], at).unwrap_err();
+            assert_eq!(refused.raw_os_error(), Some(libc::EIO), "offset {at}");
+        }
+    }
+    drop(mounted);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn warming_stores_exactly_the_bytes_each_file_holds() {
     if !fuse_available() {
         eprintln!("skipping warming: /dev/fuse or fusermount3 is unavailable");

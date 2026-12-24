@@ -138,8 +138,9 @@ impl<'a> Region<'a> {
             return None;
         }
         let bytes = self.source.as_slice()?;
-        let from = (self.start + offset) as usize;
-        bytes.get(from..from + len as usize)
+        let from = usize::try_from(self.start + offset).ok()?;
+        let to = usize::try_from(self.start + end).ok()?;
+        bytes.get(from..to)
     }
 }
 

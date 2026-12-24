@@ -290,6 +290,14 @@ fn parse_inode_widths(section: &[u8], inode_count: u32) -> Result<InodeWidths> {
     Ok(widths)
 }
 
+fn buffer_size(bytes: u64) -> Result<usize> {
+    isize::try_from(bytes)
+        .map(|n| n as usize)
+        .map_err(|_| Error::Malformed {
+            detail: "buffer is larger than this platform can address",
+        })
+}
+
 fn check_metadata_size(
     section: SectionKind,
     size: u64,
@@ -319,11 +327,12 @@ fn expand_section(stored: &[u8], kind: SectionKind, held: u64, limit: u64) -> Re
             detail: "a compressed section is too short to hold its decoded length",
         });
     }
-    let decoded_length = u64::from_le_bytes(stored[..8].try_into().unwrap());
+    let decoded_length = le_u64(stored);
     check_metadata_size(kind, decoded_length, true, held, limit)?;
+    let capacity = buffer_size(decoded_length)?;
     let mut d = zstd::bulk::Decompressor::new()?;
     let out = d
-        .decompress(&stored[8..], decoded_length as usize)
+        .decompress(&stored[8..], capacity)
         .map_err(|_| Error::Malformed {
             detail: "a compressed section failed to decompress",
         })?;
@@ -451,7 +460,8 @@ impl<'a> Image<'a> {
             });
         }
         check_metadata_size(kind, section.size - 8, false, held, self.metadata_limit)?;
-        let content_len = (section.size - 8) as usize;
+        let section_len = buffer_size(section.size)?;
+        let content_len = section_len - 8;
 
         let compressed =
             self.superblock.flags & FLAG_COMPRESSED_METADATA != 0 && kind.is_compressible();
@@ -479,7 +489,7 @@ impl<'a> Image<'a> {
             None => {
                 // The digest follows the content, so one call fetches both,
                 // which halves the calls a remote source answers.
-                let mut c = vec![0u8; section.size as usize];
+                let mut c = vec![0u8; section_len];
                 self.region.read_at(section.offset, &mut c)?;
                 let d = le_u64(&c[content_len..]);
                 c.truncate(content_len);
@@ -742,13 +752,17 @@ impl<'i> Reader<'i> {
 
         let size = take(w.size)?;
         let payload = take(w.payload)?;
-        let attrs = take(w.attrs)? as u32;
-        let nlink = take(w.nlink)? as u32;
-        let mtime = take(w.mtime).map(|t| w.mtime_base + t);
+        let attrs = u32::try_from(take(w.attrs)?).ok()?;
+        let nlink = u32::try_from(take(w.nlink)?).ok()?;
+        let mtime = if w.mtime == 0 {
+            None
+        } else {
+            Some(w.mtime_base.checked_add(take(w.mtime)?)?)
+        };
         let xattr = take(w.xattr)
             .and_then(|v| v.checked_sub(1))
-            .map(|v| v as u32);
-        let extent_count = take(w.extents)? as u32;
+            .and_then(|v| u32::try_from(v).ok());
+        let extent_count = u32::try_from(take(w.extents)?).ok()?;
 
         let (mode, uid, gid) = self.attribute(attrs)?;
         Some(Inode {
@@ -766,8 +780,11 @@ impl<'i> Reader<'i> {
 
     /// The mode, owner and group an attribute table entry holds.
     fn attribute(&self, index: u32) -> Option<(u32, u32, u32)> {
-        let at = index as usize * ATTR_ENTRY_SIZE;
-        let e = self.attrs.get(at..at + ATTR_ENTRY_SIZE)?;
+        let e = self
+            .attrs
+            .as_chunks::<ATTR_ENTRY_SIZE>()
+            .0
+            .get(index as usize)?;
         Some((le_u32(&e[0..4]), le_u32(&e[4..8]), le_u32(&e[8..12])))
     }
 
@@ -778,8 +795,7 @@ impl<'i> Reader<'i> {
         if i >= self.superblock.extent_count {
             return None;
         }
-        let at = i as usize * EXTENT_SIZE;
-        let e = self.extents.get(at..at + EXTENT_SIZE)?;
+        let e = self.extents.as_chunks::<EXTENT_SIZE>().0.get(i as usize)?;
         Some(Extent {
             stream_offset: le_u64(&e[0..8]),
             file_offset: le_u64(&e[8..16]),
@@ -791,8 +807,7 @@ impl<'i> Reader<'i> {
     pub fn dirent(&self, i: u32) -> Option<Dirent> {
         #[cfg(test)]
         DIRENT_PROBES.set(DIRENT_PROBES.get() + 1);
-        let at = i as usize * DIRENT_SIZE;
-        let e = self.dirents.get(at..at + DIRENT_SIZE)?;
+        let e = self.dirents.as_chunks::<DIRENT_SIZE>().0.get(i as usize)?;
         Some(Dirent {
             inode: le_u32(&e[0..4]),
             name_offset: le_u32(&e[4..8]),
@@ -828,8 +843,10 @@ impl<'i> Reader<'i> {
         }
 
         let starts_at = 8;
-        let pairs_at = starts_at + 4 * (set_count + 1);
-        let pool_at = pairs_at + XATTR_PAIR_SIZE * pair_count;
+        let pairs_at = usize::try_from(8 + 4 * (set_count as u64 + 1))
+            .map_err(|_| malformed("the attribute set index is too large"))?;
+        let pool_at = usize::try_from(pairs_at as u64 + XATTR_PAIR_SIZE as u64 * pair_count as u64)
+            .map_err(|_| malformed("the attribute pair table is too large"))?;
         let starts = s
             .get(starts_at..pairs_at)
             .ok_or(malformed("the attribute set index is truncated"))?;
@@ -843,7 +860,9 @@ impl<'i> Reader<'i> {
             return Err(malformed("an attribute set spans an impossible range"));
         }
 
-        let mut out = Vec::with_capacity(last - first);
+        let mut out = Vec::new();
+        out.try_reserve_exact(last - first)
+            .map_err(|_| malformed("cannot reserve an attribute list"))?;
         for i in first..last {
             let at = pairs_at + i * XATTR_PAIR_SIZE;
             let e = s
@@ -854,10 +873,12 @@ impl<'i> Reader<'i> {
             let value_off = le_u32(&e[6..10]) as usize;
             let value_len = le_u16(&e[10..12]) as usize;
             let name = pool
-                .get(name_off..name_off + name_len)
+                .get(name_off..)
+                .and_then(|tail| tail.get(..name_len))
                 .ok_or(malformed("an attribute name lies outside the pool"))?;
             let value = pool
-                .get(value_off..value_off + value_len)
+                .get(value_off..)
+                .and_then(|tail| tail.get(..value_len))
                 .ok_or(malformed("an attribute value lies outside the pool"))?;
             out.push((name, value));
         }
@@ -872,23 +893,29 @@ impl<'i> Reader<'i> {
         }
         let at = usize::try_from(node.payload).ok()?;
         let len = usize::try_from(node.size).ok()?;
-        self.names.get(at..at + len)
+        self.names.get(at..)?.get(..len)
+    }
+
+    fn entries_of(&self, dir: u32) -> Option<std::ops::Range<u64>> {
+        let node = self.inode(dir)?;
+        if node.file_type() != Some(FileType::Directory) {
+            return None;
+        }
+        let end = node.payload.checked_add(node.size)?;
+        let records = (self.dirents.len() / DIRENT_SIZE) as u64;
+        (end <= records.min(1 << 32)).then_some(node.payload..end)
     }
 
     /// Find a child of `dir` by name.
     ///
     /// Directory entries are sorted by name, so this is a binary search.
     pub fn lookup(&self, dir: u32, name: &[u8]) -> Option<u32> {
-        let node = self.inode(dir)?;
-        if node.file_type() != Some(FileType::Directory) {
-            return None;
-        }
-        let first = u32::try_from(node.payload).ok()?;
-        let mut lo = 0u32;
-        let mut hi = u32::try_from(node.size).ok()?;
+        let run = self.entries_of(dir)?;
+        let mut lo = run.start;
+        let mut hi = run.end;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let entry = self.dirent(first + mid)?;
+            let entry = self.dirent(u32::try_from(mid).ok()?)?;
             match self.name(entry)?.cmp(name) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
@@ -919,15 +946,12 @@ impl<'i> Reader<'i> {
 
     /// The entries of a directory, in name order.
     pub fn entries(&self, dir: u32) -> impl Iterator<Item = (&[u8], u32)> + '_ {
-        let node = self
-            .inode(dir)
-            .filter(|n| n.file_type() == Some(FileType::Directory));
-        let first = node.map_or(0, |n| n.payload as u32);
-        let count = node.map_or(0, |n| n.size as u32);
-        (0..count).filter_map(move |i| {
-            let entry = self.dirent(first + i)?;
-            Some((self.name(entry)?, entry.inode))
-        })
+        self.entries_of(dir)
+            .unwrap_or_default()
+            .filter_map(move |i| {
+                let entry = self.dirent(u32::try_from(i).ok()?)?;
+                Some((self.name(entry)?, entry.inode))
+            })
     }
 
     /// Validate the directory tree reachable from the root. An image without
@@ -942,28 +966,23 @@ impl<'i> Reader<'i> {
             return Ok(());
         }
         let root = self.root();
-        let node = self
-            .inode(root)
-            .filter(|n| n.file_type() == Some(FileType::Directory))
-            .ok_or(Error::Malformed {
+        if self.inode(root).and_then(|n| n.file_type()) != Some(FileType::Directory) {
+            return Err(Error::Malformed {
                 detail: "root inode is not a directory",
-            })?;
+            });
+        }
         let record_count = self.dirents.len() / DIRENT_SIZE;
         let mut seen_records = vec![0u64; record_count.div_ceil(64)];
         let mut seen_dirs = vec![0u64; (self.superblock.inode_count as usize).div_ceil(64)];
         seen_dirs[root as usize / 64] |= 1u64 << (root % 64);
-        let mut pending = vec![(node.payload, node.size)];
-        while let Some((first, count)) = pending.pop() {
+        let mut pending = vec![root];
+        while let Some(dir) = pending.pop() {
             let bad_run = || Error::Malformed {
                 detail: "directory run lies outside the entry table",
             };
-            let end = first
-                .checked_add(count)
-                .filter(|&end| end <= record_count as u64)
-                .ok_or_else(bad_run)?;
-            u32::try_from(count).map_err(|_| bad_run())?;
+            let run = self.entries_of(dir).ok_or_else(bad_run)?;
             let mut previous = None;
-            for index in first..end {
+            for index in run {
                 let index = u32::try_from(index).map_err(|_| bad_run())?;
                 let word = &mut seen_records[index as usize / 64];
                 let bit = 1u64 << (index % 64);
@@ -994,13 +1013,13 @@ impl<'i> Reader<'i> {
                     });
                 }
                 previous = Some(name);
-                let child_node = self
-                    .inode(child)
-                    .filter(|n| n.file_type().is_some())
-                    .ok_or(Error::Malformed {
-                        detail: "directory entry refers to an invalid inode",
-                    })?;
-                if child_node.file_type() == Some(FileType::Directory) {
+                let kind =
+                    self.inode(child)
+                        .and_then(|n| n.file_type())
+                        .ok_or(Error::Malformed {
+                            detail: "directory entry refers to an invalid inode",
+                        })?;
+                if kind == FileType::Directory {
                     let word = &mut seen_dirs[child as usize / 64];
                     let bit = 1u64 << (child % 64);
                     if *word & bit != 0 {
@@ -1009,37 +1028,64 @@ impl<'i> Reader<'i> {
                         });
                     }
                     *word |= bit;
-                    pending.push((child_node.payload, child_node.size));
+                    pending.push(child);
                 }
             }
         }
         Ok(())
     }
 
+    fn regular_file(&self, ino: u32) -> Result<Inode> {
+        let inode = self.inode(ino).ok_or(Error::Malformed {
+            detail: "read of an inode that does not exist",
+        })?;
+        if inode.file_type() != Some(FileType::Regular) {
+            return Err(Error::Malformed {
+                detail: "read of something that is not a regular file",
+            });
+        }
+        let word = &self.tiling_verified[(ino / 64) as usize];
+        let mask = 1u64 << (ino % 64);
+        if word.load(Ordering::Relaxed) & mask == 0 {
+            self.check_tiling(&inode)?;
+            word.fetch_or(mask, Ordering::Relaxed);
+        }
+        Ok(inode)
+    }
+
     /// Read a whole file.
     ///
     /// Prefer [`Reader::read`] when only part of a file is wanted; this exists
     /// for the common case of small files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the inode or its extents are invalid, the buffer
+    /// cannot be reserved, or the content cannot be read and verified.
     pub fn read_all(&self, ino: u32) -> Result<Vec<u8>> {
-        let node = self.inode(ino).ok_or(Error::Malformed {
-            detail: "read of an inode that does not exist",
+        let node = self.regular_file(ino)?;
+        let size = usize::try_from(node.size).map_err(|_| Error::Malformed {
+            detail: "file is larger than this platform can address",
         })?;
-        let mut out = vec![
-            0u8;
-            usize::try_from(node.size).map_err(|_| Error::Malformed {
-                detail: "file is larger than this platform can address",
-            })?
-        ];
-        let mut at = 0usize;
-        while at < out.len() {
-            let n = self.read(ino, at as u64, &mut out[at..])?;
-            if n == 0 {
-                break;
-            }
-            at += n;
-        }
-        out.truncate(at);
+        let mut out = Vec::new();
+        out.try_reserve_exact(size).map_err(|_| Error::Malformed {
+            detail: "cannot reserve a buffer for the whole file",
+        })?;
+        out.resize(size, 0);
+        self.read(ino, 0, &mut out)?;
         Ok(out)
+    }
+
+    fn check_stream_range(&self, start: u64, length: u64) -> Result<()> {
+        if start
+            .checked_add(length)
+            .is_none_or(|end| end > self.superblock.stream_length)
+        {
+            return Err(Error::Malformed {
+                detail: "an extent lies outside the stream",
+            });
+        }
+        Ok(())
     }
 
     /// Check that a regular file's extents tile it exactly.
@@ -1054,7 +1100,7 @@ impl<'i> Reader<'i> {
             };
         }
         if inode.extent_count == 1 {
-            return Ok(());
+            return self.check_stream_range(inode.payload, inode.size);
         }
         let first = u32::try_from(inode.payload).map_err(|_| Error::Malformed {
             detail: "a file's first extent index does not fit the extent table",
@@ -1074,6 +1120,7 @@ impl<'i> Reader<'i> {
             let e = self.extent(i).ok_or(Error::Malformed {
                 detail: "a file references an extent that cannot be read",
             })?;
+            self.check_stream_range(e.stream_offset, u64::from(e.length))?;
             if e.file_offset != expected {
                 return Err(Error::Malformed {
                     detail: "a file's extents leave a gap or overlap",
@@ -1100,7 +1147,9 @@ impl<'i> Reader<'i> {
             let remaining = inode.size - offset;
             return Ok((inode.payload + offset, remaining));
         }
-        let first = inode.payload as u32;
+        let first = u32::try_from(inode.payload).map_err(|_| Error::Malformed {
+            detail: "a file's first extent index does not fit the extent table",
+        })?;
         let count = inode.extent_count;
         let mut lo = 0u32;
         let mut hi = count;
@@ -1247,21 +1296,26 @@ impl<'i> Reader<'i> {
     /// The stream ranges holding a regular file's bytes, as
     /// `(stream_offset, file_offset, length)` in ascending file order.
     ///
-    /// Empty for anything that is not a regular file with content.
+    /// Empty for invalid files and for inodes without regular file content.
     pub fn file_extents(&self, ino: u32) -> Vec<(u64, u64, u64)> {
-        let Some(node) = self.inode(ino) else {
+        let Ok(node) = self.regular_file(ino) else {
             return Vec::new();
         };
-        if node.file_type() != Some(FileType::Regular) {
+        if node.size == 0 {
             return Vec::new();
         }
         match node.extent_count {
             0 => Vec::new(),
             1 => vec![(node.payload, 0, node.size)],
-            n => (0..n)
-                .filter_map(|k| self.extent(node.payload as u32 + k))
-                .map(|e| (e.stream_offset, e.file_offset, e.length as u64))
-                .collect(),
+            n => {
+                let mut ranges = Vec::with_capacity(n as usize);
+                ranges.extend(
+                    (node.payload..node.payload + u64::from(n))
+                        .filter_map(|i| self.extent(u32::try_from(i).ok()?))
+                        .map(|e| (e.stream_offset, e.file_offset, u64::from(e.length))),
+                );
+                ranges
+            }
         }
     }
 
@@ -1280,8 +1334,8 @@ impl<'i> Reader<'i> {
     /// The block holding byte `offset` of regular file `ino`, or `None` when
     /// the file has no byte there.
     pub fn block_of(&self, ino: u32, offset: u64) -> Option<u32> {
-        let inode = self.inode(ino)?;
-        if inode.file_type() != Some(FileType::Regular) || offset >= inode.size {
+        let inode = self.regular_file(ino).ok()?;
+        if offset >= inode.size {
             return None;
         }
         let (stream_offset, _) = self.locate(&inode, offset).ok()?;
@@ -1334,7 +1388,7 @@ impl<'i> Reader<'i> {
         let region = self.region;
         // The digest sits immediately after the block, so one call fetches
         // both. Reading it separately doubled the calls into the source.
-        let mut raw = vec![0u8; e.stored_length as usize + 8];
+        let mut raw = vec![0u8; buffer_size(u64::from(e.stored_length) + 8)?];
         self.note(|m| &m.source_calls);
         self.note_n(|m| &m.source_bytes, raw.len() as u64);
         self.phase(
@@ -1344,6 +1398,8 @@ impl<'i> Reader<'i> {
         let (stored, tail) = raw.split_at(e.stored_length as usize);
         self.check_block(&e, stored, tail)?;
         raw.truncate(e.stored_length as usize);
+        #[cfg(feature = "zstd")]
+        let decoded_capacity = buffer_size(u64::from(e.decoded_length))?;
         let decoded = match e.codec {
             Codec::Stored => raw,
             #[cfg(feature = "zstd")]
@@ -1352,10 +1408,7 @@ impl<'i> Reader<'i> {
                 // exactly sized allocation. `decode_all` does not know the
                 // size and grows its buffer as it goes.
                 let mut d = zstd::bulk::Decompressor::new()?;
-                self.phase(
-                    |m| &m.decode_ns,
-                    || d.decompress(&raw, e.decoded_length as usize),
-                )?
+                self.phase(|m| &m.decode_ns, || d.decompress(&raw, decoded_capacity))?
             }
             #[cfg(not(feature = "zstd"))]
             Codec::Zstd => {
@@ -1366,10 +1419,8 @@ impl<'i> Reader<'i> {
             #[cfg(feature = "zstd")]
             Codec::ZstdBcj => {
                 let mut d = zstd::bulk::Decompressor::new()?;
-                let mut out = self.phase(
-                    |m| &m.decode_ns,
-                    || d.decompress(&raw, e.decoded_length as usize),
-                )?;
+                let mut out =
+                    self.phase(|m| &m.decode_ns, || d.decompress(&raw, decoded_capacity))?;
                 self.phase(|m| &m.decode_ns, || crate::bcj::decode(&mut out));
                 out
             }
@@ -1380,7 +1431,7 @@ impl<'i> Reader<'i> {
                 });
             }
             #[cfg(feature = "zstd")]
-            Codec::ZstdDict => self.decompress_with_dictionary(&raw, e.decoded_length as usize)?,
+            Codec::ZstdDict => self.decompress_with_dictionary(&raw, decoded_capacity)?,
             #[cfg(not(feature = "zstd"))]
             Codec::ZstdDict => {
                 return Err(Error::UnsupportedCodec {
@@ -1389,7 +1440,7 @@ impl<'i> Reader<'i> {
             }
             #[cfg(feature = "zstd")]
             Codec::ZstdDictBcj => {
-                let mut out = self.decompress_with_dictionary(&raw, e.decoded_length as usize)?;
+                let mut out = self.decompress_with_dictionary(&raw, decoded_capacity)?;
                 self.phase(|m| &m.decode_ns, || crate::bcj::decode(&mut out));
                 out
             }
@@ -1400,7 +1451,7 @@ impl<'i> Reader<'i> {
                 });
             }
         };
-        if decoded.len() as u32 != e.decoded_length {
+        if decoded.len() != e.decoded_length as usize {
             return Err(Error::Malformed {
                 detail: "a block decoded to a length other than the one recorded",
             });
@@ -1413,20 +1464,7 @@ impl<'i> Reader<'i> {
     /// A read starting inside the file and extending past its end returns the
     /// bytes that exist. A read starting at or after the end returns zero.
     pub fn read(&self, ino: u32, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let inode = self.inode(ino).ok_or(Error::Malformed {
-            detail: "read of an inode that does not exist",
-        })?;
-        if inode.file_type() != Some(FileType::Regular) {
-            return Err(Error::Malformed {
-                detail: "read of something that is not a regular file",
-            });
-        }
-        let word = &self.tiling_verified[(ino / 64) as usize];
-        let mask = 1u64 << (ino % 64);
-        if word.load(Ordering::Relaxed) & mask == 0 {
-            self.check_tiling(&inode)?;
-            word.fetch_or(mask, Ordering::Relaxed);
-        }
+        let inode = self.regular_file(ino)?;
         if offset >= inode.size {
             return Ok(0);
         }
@@ -1439,26 +1477,25 @@ impl<'i> Reader<'i> {
             let at = offset + done as u64;
             let (stream_offset, extent_left) =
                 self.phase(|m| &m.resolve_ns, || self.locate(&inode, at))?;
-            if stream_offset >= self.superblock.stream_length {
-                return Err(Error::Malformed {
-                    detail: "an extent points past the end of the stream",
-                });
-            }
             let (block_index, within) =
                 self.blocks.locate(stream_offset).ok_or(Error::Malformed {
                     detail: "a stream offset falls outside the block index",
                 })?;
-            let within = within as usize;
+            let within = usize::try_from(within).map_err(|_| Error::Malformed {
+                detail: "block offset exceeds the address space",
+            })?;
             let bytes = self.block(block_index, streaming)?;
             let available = bytes.len().checked_sub(within).ok_or(Error::Malformed {
                 detail: "an extent points past the end of its block",
             })?;
-            if available == 0 {
+            let n = (available as u64)
+                .min(extent_left)
+                .min((want - done) as u64) as usize;
+            if n == 0 {
                 return Err(Error::Malformed {
-                    detail: "an extent points at the end of its block",
+                    detail: "a read cannot advance inside the extent",
                 });
             }
-            let n = available.min(extent_left as usize).min(want - done);
             self.phase(
                 |m| &m.copy_ns,
                 || buf[done..done + n].copy_from_slice(&bytes[within..within + n]),
@@ -2061,6 +2098,58 @@ mod tests_support {
             .copy_from_slice(&checksum.to_le_bytes());
     }
 
+    /// An image far larger than what the test holds: `prefix`, then `cycle`
+    /// over and over.
+    pub struct Cyclic {
+        prefix: Vec<u8>,
+        cycle: Vec<u8>,
+        size: u64,
+    }
+
+    impl Cyclic {
+        pub fn image(mut prefix: Vec<u8>, cycle: Vec<u8>, size: u64) -> Image<'static> {
+            prefix[16..24].copy_from_slice(&size.to_le_bytes());
+            seal(&mut prefix);
+            let source = Cyclic {
+                prefix,
+                cycle,
+                size,
+            };
+            Image::new(source, 0, size).unwrap()
+        }
+    }
+
+    impl ByteSource for Cyclic {
+        fn size(&self) -> u64 {
+            self.size
+        }
+
+        fn read_at(&self, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
+            while !buf.is_empty() {
+                let from = match offset.checked_sub(self.prefix.len() as u64) {
+                    None => &self.prefix[offset as usize..],
+                    Some(past) => &self.cycle[(past % self.cycle.len() as u64) as usize..],
+                };
+                let n = from.len().min(buf.len());
+                buf[..n].copy_from_slice(&from[..n]);
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Ok(())
+        }
+    }
+
+    /// Edit a stored section in place, then repair both digests.
+    pub fn patch_section(image: &mut [u8], kind: SectionKind, edit: impl FnOnce(&mut [u8])) {
+        let entry = 56 + kind as usize * 16;
+        let start = le_u64(&image[entry..]) as usize;
+        let end = start + le_u64(&image[entry + 8..]) as usize - 8;
+        edit(&mut image[start..end]);
+        let d = digest(&image[start..end]);
+        image[end..end + 8].copy_from_slice(&d.to_le_bytes());
+        seal(image);
+    }
+
     /// Lays out a whole image: superblock, 4096-aligned sections each with a
     /// trailing digest, then a data area.
     pub struct Builder {
@@ -2196,12 +2285,13 @@ mod tests_support {
         pub extents: Vec<Extent>,
         pub dirents: Vec<Dirent>,
         pub names: Vec<u8>,
+        pub xattrs: Vec<u8>,
     }
 
     /// Encode inodes the way `docs/format.md` describes: a header of widths,
     /// then one array per field. Written independently of the writer so the
     /// fixtures exercise the specification rather than the implementation.
-    fn enc_inodes(records: &[Inode]) -> (Vec<u8>, Vec<u8>) {
+    pub(super) fn enc_inodes(records: &[Inode]) -> (Vec<u8>, Vec<u8>) {
         if records.is_empty() {
             return (Vec::new(), Vec::new());
         }
@@ -2233,8 +2323,25 @@ mod tests_support {
             w(&extents),
         );
 
-        let mut out = vec![widths.0, widths.1, widths.2, widths.3, 0, 0, widths.4, 0];
-        out.extend_from_slice(&0u64.to_le_bytes());
+        let base = records.iter().filter_map(|r| r.mtime).min().unwrap_or(0);
+        let times: Vec<_> = records
+            .iter()
+            .filter_map(|r| r.mtime.map(|t| t - base))
+            .collect();
+        let time_width = if times.is_empty() { 0 } else { w(&times) };
+        let sets: Vec<_> = records
+            .iter()
+            .map(|r| r.xattr.map_or(0, |i| u64::from(i) + 1))
+            .collect();
+        let set_width = if sets.iter().all(|&i| i == 0) {
+            0
+        } else {
+            w(&sets)
+        };
+        let mut out = vec![
+            widths.0, widths.1, widths.2, widths.3, time_width, set_width, widths.4, 0,
+        ];
+        out.extend_from_slice(&base.to_le_bytes());
         let push = |v: u64, width: u8, out: &mut Vec<u8>| {
             out.extend_from_slice(&v.to_le_bytes()[..width as usize]);
         };
@@ -2253,6 +2360,12 @@ mod tests_support {
         }
         for v in &nlinks {
             push(*v, widths.3, &mut out);
+        }
+        for r in records {
+            push(r.mtime.unwrap_or(base) - base, time_width, &mut out);
+        }
+        for set in sets {
+            push(set, set_width, &mut out);
         }
         for v in &extents {
             push(*v, widths.4, &mut out);
@@ -2295,6 +2408,7 @@ mod tests_support {
                 (SectionKind::Names, self.names.clone()),
                 (SectionKind::Extents, extents),
                 (SectionKind::Attributes, attributes),
+                (SectionKind::ExtendedAttributes, self.xattrs.clone()),
             ]
             .into_iter()
             .chain(
@@ -2375,25 +2489,8 @@ mod tests_support {
         e
     }
 
-    /// A whole valid image: superblock plus three zero-filled sections.
     pub fn valid_image() -> Vec<u8> {
-        let mut b = [0u8; SUPERBLOCK_SIZE];
-        b[0..8].copy_from_slice(&MAGIC);
-        b[8..10].copy_from_slice(&VERSION_MAJOR.to_le_bytes());
-        b[10..12].copy_from_slice(&VERSION_MINOR.to_le_bytes());
-        b[14..16].copy_from_slice(&Codec::Stored.bit().to_le_bytes());
-        b[16..24].copy_from_slice(&(4096u64 * 4).to_le_bytes());
-        b[24..32].copy_from_slice(&1234u64.to_le_bytes());
-        b[32..36].copy_from_slice(&65536u32.to_le_bytes());
-        b[36..40].copy_from_slice(&3u32.to_le_bytes());
-        b[56..64].copy_from_slice(&4096u64.to_le_bytes());
-        b[64..72].copy_from_slice(&4096u64.to_le_bytes());
-        let d = digest(&b[..Superblock::CHECKSUM_OFFSET]);
-        b[Superblock::CHECKSUM_OFFSET..].copy_from_slice(&d.to_le_bytes());
-
-        let mut image = b.to_vec();
-        image.resize(4096 * 4, 0);
-        image
+        Builder::default().build()
     }
 }
 
@@ -2403,18 +2500,15 @@ mod section_tests {
     use super::*;
 
     fn one_block_image() -> Vec<u8> {
-        let b = Builder::default();
-        let data_at = {
-            let probe = Builder::default().section(SectionKind::Blocks, vec![0u8; 16]);
-            probe.data_offset()
+        let b = Builder {
+            stream_length: 4096,
+            ..Builder::default()
         };
-        b.section(
-            SectionKind::Blocks,
-            block_entry(data_at, 100, 4096, Codec::Stored),
-        )
-        .block_count(1)
-        .with_data(vec![0xEE; 200])
-        .build()
+        let mut b = b.section(SectionKind::Blocks, vec![0; BLOCK_ENTRY_SIZE]);
+        b.sections[0].1 = block_entry(b.data_offset(), 4096, 4096, Codec::Stored);
+        let mut data = vec![0xEE; 4096];
+        data.extend(digest(&data).to_le_bytes());
+        b.block_count(1).with_data(data).build()
     }
 
     #[test]
@@ -2424,7 +2518,7 @@ mod section_tests {
         let index = opened.block_index().unwrap();
         assert_eq!(index.count(), 1);
         let e = index.get(0).unwrap();
-        assert_eq!(e.stored_length, 100);
+        assert_eq!(e.stored_length, 4096);
         assert_eq!(e.decoded_length, 4096);
         assert_eq!(e.codec, Codec::Stored);
         assert!(index.get(1).is_none());
@@ -2474,27 +2568,33 @@ mod section_tests {
     fn rejects_a_decoded_length_larger_than_block_size() {
         let probe = Builder::default().section(SectionKind::Blocks, vec![0u8; 16]);
         let at = probe.data_offset();
-        let image = Builder::default()
-            .section(
-                SectionKind::Blocks,
-                block_entry(at, 100, 1 << 20, Codec::Stored),
-            )
-            .block_count(1)
-            .with_data(vec![0xEE; 200])
-            .build();
+        let image = Builder {
+            stream_length: 4096,
+            ..Builder::default()
+        }
+        .section(
+            SectionKind::Blocks,
+            block_entry(at, 100, 1 << 20, Codec::Stored),
+        )
+        .block_count(1)
+        .with_data(vec![0xEE; 200])
+        .build();
         let opened = Image::new(image.clone(), 0, image.len() as u64).unwrap();
         assert!(matches!(opened.block_index(), Err(Error::Malformed { .. })));
     }
 
     #[test]
     fn rejects_a_block_outside_the_image() {
-        let image = Builder::default()
-            .section(
-                SectionKind::Blocks,
-                block_entry(1 << 40, 100, 4096, Codec::Stored),
-            )
-            .block_count(1)
-            .build();
+        let image = Builder {
+            stream_length: 4096,
+            ..Builder::default()
+        }
+        .section(
+            SectionKind::Blocks,
+            block_entry(1 << 40, 100, 4096, Codec::Stored),
+        )
+        .block_count(1)
+        .build();
         let opened = Image::new(image.clone(), 0, image.len() as u64).unwrap();
         assert!(matches!(opened.block_index(), Err(Error::Malformed { .. })));
     }
@@ -2504,15 +2604,18 @@ mod section_tests {
     fn rejects_a_block_whose_codec_is_absent_from_the_mask() {
         let probe = Builder::default().section(SectionKind::Blocks, vec![0u8; 16]);
         let at = probe.data_offset();
-        let image = Builder::default()
-            .section(
-                SectionKind::Blocks,
-                block_entry(at, 100, 4096, Codec::ZstdDict),
-            )
-            .block_count(1)
-            .codec_mask(Codec::Stored.bit() | Codec::ZstdDict.bit())
-            .with_data(vec![0xEE; 200])
-            .build();
+        let image = Builder {
+            stream_length: 4096,
+            ..Builder::default()
+        }
+        .section(
+            SectionKind::Blocks,
+            block_entry(at, 100, 4096, Codec::ZstdDict),
+        )
+        .block_count(1)
+        .codec_mask(Codec::Stored.bit() | Codec::ZstdDict.bit())
+        .with_data(vec![0xEE; 200])
+        .build();
         // codec_mask names zstd, which this build cannot decode, so open fails first
         assert!(matches!(
             Image::new(image.clone(), 0, image.len() as u64),
@@ -2531,14 +2634,17 @@ mod mmap_tests {
     fn a_mapped_image_lends_its_metadata() {
         let probe = Builder::default().section(SectionKind::Blocks, vec![0u8; 16]);
         let at = probe.data_offset();
-        let image = Builder::default()
-            .section(
-                SectionKind::Blocks,
-                block_entry(at, 100, 4096, Codec::Stored),
-            )
-            .block_count(1)
-            .with_data(vec![0xEE; 200])
-            .build();
+        let image = Builder {
+            stream_length: 4096,
+            ..Builder::default()
+        }
+        .section(
+            SectionKind::Blocks,
+            block_entry(at, 100, 4096, Codec::Stored),
+        )
+        .block_count(1)
+        .with_data(vec![0xEE; 200])
+        .build();
 
         let path = std::env::temp_dir().join("stipplefs-mmap.img");
         std::fs::write(&path, &image).unwrap();
@@ -2565,7 +2671,6 @@ mod mmap_tests {
 
 #[cfg(test)]
 mod robustness_tests {
-    use super::tests_support::{Builder, block_entry};
     use super::*;
 
     /// Deterministic generator, so a failing case is reproducible from its seed.
@@ -2591,16 +2696,7 @@ mod robustness_tests {
     }
 
     fn sound_image() -> Vec<u8> {
-        let probe = Builder::default().section(SectionKind::Blocks, vec![0u8; 32]);
-        let at = probe.data_offset();
-        let mut blocks = block_entry(at, 100, 4096, Codec::Stored);
-        blocks.extend(block_entry(at + 108, 50, 4096, Codec::Stored));
-        Builder::default()
-            .section(SectionKind::Blocks, blocks)
-            .section(SectionKind::Inodes, vec![7u8; 120])
-            .block_count(2)
-            .with_data(vec![0xEE; 300])
-            .build()
+        super::read_tests::fs().build()
     }
 
     /// Exercises every public entry point. Any outcome is acceptable except a
@@ -2733,7 +2829,7 @@ mod robustness_tests {
 
 #[cfg(test)]
 mod read_tests {
-    use super::tests_support::Fs;
+    use super::tests_support::{Builder, Cyclic, Fs, block_entry, enc_inodes, patch_section};
     use super::*;
     use crate::format::{S_IFDIR, S_IFLNK, S_IFREG};
 
@@ -2825,6 +2921,7 @@ mod read_tests {
                 },
             ],
             names: NAMES.to_vec(),
+            xattrs: Vec::new(),
         }
     }
 
@@ -3078,6 +3175,223 @@ mod read_tests {
         v
     }
 
+    fn image_of(bytes: Vec<u8>) -> Image<'static> {
+        let size = bytes.len() as u64;
+        Image::new(bytes, 0, size).unwrap()
+    }
+
+    #[test]
+    fn table_lookups_past_the_end_find_nothing() {
+        let image = image_of(fs().build());
+        let reader = image.reader().unwrap();
+        for index in [4, 1 << 29, 1 << 30, u32::MAX] {
+            assert!(reader.attribute(index).is_none(), "{index}");
+            assert!(reader.extent(index).is_none(), "{index}");
+            assert!(reader.dirent(index).is_none(), "{index}");
+        }
+    }
+
+    #[test]
+    fn a_timestamp_past_the_last_second_is_refused() {
+        let mut f = fs();
+        f.inodes[0].mtime = Some(5);
+        f.inodes[1].mtime = Some(6);
+        let mut bytes = f.build();
+        patch_section(&mut bytes, SectionKind::Inodes, |table| {
+            table[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        });
+        let image = image_of(bytes);
+        let reader = image.reader().unwrap();
+        assert_eq!(reader.inode(0).unwrap().mtime, Some(u64::MAX));
+        assert_eq!(reader.inode(1), None);
+        assert!(reader.read(1, 0, &mut [0]).is_err());
+    }
+
+    #[test]
+    fn attribute_sets_the_section_cannot_hold_are_refused() {
+        for (sets, pairs) in [(0, 0), (1, u32::MAX), (u32::MAX, 0), (u32::MAX, u32::MAX)] {
+            let mut f = fs();
+            f.inodes[1].xattr = Some(0);
+            f.xattrs = [sets, pairs, 0, 0].map(u32::to_le_bytes).concat();
+            let image = image_of(f.build());
+            assert!(
+                matches!(
+                    image.reader().unwrap().xattrs(1),
+                    Err(Error::Malformed { .. })
+                ),
+                "{sets} sets and {pairs} pairs"
+            );
+        }
+    }
+
+    #[test]
+    fn a_directory_larger_than_its_table_is_not_probed() {
+        for (first, count) in [(0, 4), (0, u32::MAX.into()), (3, 1), (u64::MAX, 2)] {
+            let mut f = fs();
+            f.inodes[0].payload = first;
+            f.inodes[0].size = count;
+            let image = image_of(f.build());
+            let reader = image.reader().unwrap();
+            DIRENT_PROBES.set(0);
+            assert_eq!(reader.entries(0).next(), None, "{count} from {first}");
+            assert_eq!(reader.lookup(0, b"alpha"), None, "{count} from {first}");
+            assert_eq!(DIRENT_PROBES.get(), 0, "{count} from {first}");
+        }
+    }
+
+    #[test]
+    fn content_must_lie_inside_the_stream() {
+        let end = stream().len() as u64;
+        let single = |payload, size| {
+            let mut f = fs();
+            f.inodes[1].payload = payload;
+            f.inodes[1].size = size;
+            (f, 1)
+        };
+        let last_extent_at = |stream_offset| {
+            let mut f = fs();
+            f.extents[1].stream_offset = stream_offset;
+            (f, 2)
+        };
+        for (what, (f, ino), valid) in [
+            ("one extent up to the end", single(end - 2, 2), true),
+            ("one extent past the end", single(end - 1, 2), false),
+            ("one extent of 4 GiB", single(0, 1 << 32), false),
+            ("one extent that wraps", single(u64::MAX, 2), false),
+            ("a size of 64 bits", single(0, u64::MAX), false),
+            (
+                "a last extent up to the end",
+                last_extent_at(end - 50),
+                true,
+            ),
+            (
+                "a last extent past the end",
+                last_extent_at(end - 49),
+                false,
+            ),
+            ("a last extent that wraps", last_extent_at(u64::MAX), false),
+        ] {
+            let image = image_of(f.build());
+            let reader = image.reader().unwrap();
+            for offset in [0, 1] {
+                assert_eq!(reader.block_of(ino, offset).is_some(), valid, "{what}");
+                match reader.read(ino, offset, &mut [0]) {
+                    Ok(n) => assert!(valid && n == 1, "{what}"),
+                    Err(Error::Malformed { .. }) => assert!(!valid, "{what}"),
+                    Err(other) => panic!("{what}: {other}"),
+                }
+            }
+            assert_eq!(!reader.file_extents(ino).is_empty(), valid, "{what}");
+            assert_eq!(reader.read_all(ino).is_ok(), valid, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_whole_file_read_refuses_a_directory_of_any_size() {
+        let mut f = fs();
+        f.inodes[0].size = u64::MAX;
+        let image = image_of(f.build());
+        assert!(matches!(
+            image.reader().unwrap().read_all(0),
+            Err(Error::Malformed { .. })
+        ));
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn a_section_past_the_address_space_is_not_read_as_empty() {
+        let mut prefix = Builder::default().build();
+        prefix.truncate(SUPERBLOCK_SIZE);
+        let size = (1u64 << 32) + 8;
+        let entry = 56 + SectionKind::Names as usize * 16;
+        prefix[entry..entry + 8].copy_from_slice(&(SUPERBLOCK_SIZE as u64).to_le_bytes());
+        prefix[entry + 8..entry + 16].copy_from_slice(&size.to_le_bytes());
+        let mut cycle = digest(&[]).to_le_bytes().to_vec();
+        cycle.resize(4096, 0);
+        let length = (SUPERBLOCK_SIZE as u64 + size).next_multiple_of(4096);
+        let mut image = Cyclic::image(prefix, cycle, length);
+        image.set_metadata_limit(u64::MAX);
+        assert!(matches!(
+            image.section_data(SectionKind::Names),
+            Err(Error::Malformed { .. })
+        ));
+    }
+
+    /// Reads where 4 GiB of the extent are left and across offset 4 GiB, on a
+    /// second thread because a truncated length made the loop spin.
+    #[test]
+    fn a_file_larger_than_four_gibibytes_reads_back() {
+        let boundary = 1u64 << 32;
+        let block_size = 1u32 << 20;
+        let count = (boundary / u64::from(block_size)) as u32 + 1;
+        let size = u64::from(count) * u64::from(block_size);
+        let mut f = tree(&[(0, b"large", 1, S_IFREG)]);
+        f.inodes[1].size = size;
+        f.inodes[1].extent_count = 1;
+        let (inodes, attrs) = enc_inodes(&f.inodes);
+        let mut b = Builder {
+            inode_count: 2,
+            block_size,
+            block_count: count,
+            stream_length: size,
+            ..Builder::default()
+        }
+        .section(SectionKind::Inodes, inodes)
+        .section(SectionKind::Attributes, attrs)
+        .section(
+            SectionKind::Blocks,
+            vec![0; count as usize * BLOCK_ENTRY_SIZE],
+        );
+        let mut at = b.data_offset();
+        let entries = &mut b.sections.last_mut().unwrap().1;
+        entries.clear();
+        for _ in 0..count {
+            entries.extend(block_entry(at, block_size, block_size, Codec::Stored));
+            at += u64::from(block_size) + 8;
+        }
+        let mut block = vec![0; block_size as usize];
+        block[..2].copy_from_slice(b"ab");
+        block[block_size as usize - 2..].copy_from_slice(b"yz");
+        block.extend(digest(&block).to_le_bytes());
+        let image = Cyclic::image(b.build(), block, at.next_multiple_of(4096));
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let reader = image.reader().unwrap();
+            for (offset, expected) in [
+                (0, &b"a"[..]),
+                (1, b"b"),
+                (size - boundary, b"a"),
+                (boundary - 2, b"yzab"),
+            ] {
+                let mut bytes = vec![0; expected.len()];
+                assert_eq!(reader.read(1, offset, &mut bytes).unwrap(), bytes.len());
+                assert_eq!(bytes, expected, "offset {offset}");
+            }
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the reads did not finish");
+    }
+
+    #[test]
+    fn metadata_buffers_must_fit_in_one_allocation() {
+        assert_eq!(buffer_size(isize::MAX as u64).unwrap(), isize::MAX as usize);
+        assert!(buffer_size(isize::MAX as u64 + 1).is_err());
+        #[cfg(target_pointer_width = "32")]
+        assert!(buffer_size((1u64 << 32) + 8).is_err());
+    }
+
+    #[test]
+    fn symlink_targets_must_fit_the_name_table() {
+        let mut f = fs();
+        f.inodes[3].size += 1;
+        let bytes = f.build();
+        let image = Image::new(bytes.as_slice(), 0, bytes.len() as u64).unwrap();
+        assert_eq!(image.reader().unwrap().symlink_target(3), None);
+    }
+
     #[test]
     fn reads_a_single_extent_file() {
         let image = fs().build();
@@ -3216,6 +3530,9 @@ mod read_tests {
             let img = Image::new(image.clone(), 0, image.len() as u64).unwrap();
             let r = img.reader().unwrap();
             assert_eq!(r.read(1, 0, &mut [0]).unwrap(), 1);
+            assert!(r.file_extents(2).is_empty());
+            assert!(r.block_of(2, 0).is_none());
+            assert!(r.read_all(2).is_err());
             for _ in 0..2 {
                 assert!(matches!(
                     r.read(2, 0, &mut [0]),
@@ -3358,6 +3675,7 @@ mod cache_integration_tests {
 #[cfg(all(test, feature = "zstd"))]
 mod zstd_tests {
     use super::read_tests::fs as base_fs;
+    use super::tests_support::patch_section;
     use super::*;
 
     #[test]
@@ -3417,11 +3735,12 @@ mod zstd_tests {
         compressed.codec = Codec::Zstd;
         let mut image = compressed.build();
 
-        // Overstate the first block's decoded length in the block index.
+        // Keep the declared block and stream lengths consistent with each other.
         let img = Image::new(image.clone(), 0, image.len() as u64).unwrap();
         let blocks = img.superblock().section(SectionKind::Blocks);
-        let at = blocks.offset as usize + 12;
-        image[at..at + 3].copy_from_slice(&[0xff, 0x0f, 0x00]);
+        let at = blocks.offset as usize + BLOCK_ENTRY_SIZE + 12;
+        image[at..at + 4].copy_from_slice(&4095u32.to_le_bytes());
+        image[24..32].copy_from_slice(&8191u64.to_le_bytes());
         let end = (blocks.offset + blocks.size) as usize;
         let d = digest(&image[blocks.offset as usize..end - 8]).to_le_bytes();
         image[end - 8..end].copy_from_slice(&d);
@@ -3430,39 +3749,22 @@ mod zstd_tests {
 
         let img = Image::new(image.clone(), 0, image.len() as u64).unwrap();
         let r = img.reader().unwrap();
-        let mut buf = vec![0u8; 100];
-        assert!(r.read(1, 0, &mut buf).is_err());
+        assert!(r.block_bytes(1).is_err());
     }
 
-    /// Rewrite one inode's entry in a parallel array, then repair the section
-    /// and superblock digests so the reader gets as far as the field itself
-    /// rather than stopping at a checksum.
+    /// Rewrite one inode's entry in a parallel array, so the reader gets as
+    /// far as the field itself rather than stopping at a checksum.
     fn with_inode_field(field: usize, ino: usize, value: u64) -> Vec<u8> {
-        let mut image = base_fs().build();
-        let (offset, size) = {
-            let img = Image::new(image.clone(), 0, image.len() as u64).unwrap();
-            let s = img.superblock().section(SectionKind::Inodes);
-            (s.offset as usize, s.size as usize)
-        };
-        let n = {
-            let img = Image::new(image.clone(), 0, image.len() as u64).unwrap();
-            img.superblock().inode_count as usize
-        };
-        let widths: Vec<u8> = image[offset..offset + 7].to_vec();
-        let width = widths[field] as usize;
-        assert!(width > 0, "array {field} is not present in this fixture");
-        let mut at = offset + INODE_HEADER_SIZE;
-        for w in &widths[..field] {
-            at += n * *w as usize;
-        }
-        at += ino * width;
-        image[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
-
-        let end = offset + size;
-        let d = digest(&image[offset..end - 8]).to_le_bytes();
-        image[end - 8..end].copy_from_slice(&d);
-        let sb = digest(&image[..Superblock::CHECKSUM_OFFSET]).to_le_bytes();
-        image[Superblock::CHECKSUM_OFFSET..SUPERBLOCK_SIZE].copy_from_slice(&sb);
+        let f = base_fs();
+        let mut image = f.build();
+        patch_section(&mut image, SectionKind::Inodes, |table| {
+            let widths: Vec<_> = table[..7].iter().map(|&w| usize::from(w)).collect();
+            let width = widths[field];
+            assert!(width > 0, "array {field} is not present in this fixture");
+            let before: usize = widths[..field].iter().sum();
+            let at = INODE_HEADER_SIZE + before * f.inodes.len() + ino * width;
+            table[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
+        });
         image
     }
 

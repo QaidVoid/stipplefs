@@ -315,6 +315,10 @@ For a file with extents `e[0..n]`, a reader SHALL reject the image unless
 e[k-1].length`, and the sum of lengths equals the inode's `size`. Together
 these forbid gaps, overlaps, and disagreement with the recorded size.
 
+Every extent SHALL end at or before `stream_length`. For a single extent
+this means `payload + size` fits in 64 bits and is at most `stream_length`.
+For a table entry the same rule applies to `stream_offset + length`.
+
 Resolving a file offset is a binary search over that run on `file_offset`.
 
 ## Inode table

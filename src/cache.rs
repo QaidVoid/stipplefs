@@ -196,7 +196,7 @@ impl BlockCache {
                 // A run keeps only enough to serve the reads landing inside
                 // the block it is passing through. Letting it fill a large
                 // budget costs memory it will never read again.
-                let cap = (self.budget / 8).max(2 * bytes.len());
+                let cap = (self.budget / 8).max(bytes.len().saturating_mul(2));
                 drop_streamed_over(&mut inner, cap.saturating_sub(bytes.len()));
             }
             self.examined.fetch_add(
@@ -260,7 +260,7 @@ fn drop_streamed_over(inner: &mut Inner, cap: usize) {
 /// inspected to decide.
 fn evict_for(inner: &mut Inner, incoming: usize, budget: usize) -> u64 {
     let mut examined = 0;
-    while inner.used + incoming > budget {
+    while inner.used > budget - incoming {
         let Some((_, index)) = inner.order.pop_first() else {
             return examined;
         };

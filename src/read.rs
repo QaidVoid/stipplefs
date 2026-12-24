@@ -659,11 +659,10 @@ pub struct Reader<'i> {
     dictionary: Option<zstd::dict::DecoderDictionary<'static>>,
 }
 
-// Counts extent table probes so tests can check that resolution does not scan
-// a file's extents. Thread local because the harness runs tests in parallel and
-// a shared counter would be inflated by whatever else is running.
+// Thread-local counters keep concurrent tests from inflating each other's probe counts.
 #[cfg(test)]
 thread_local! {
+    static DIRENT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static EXTENT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -765,6 +764,8 @@ impl<'i> Reader<'i> {
 
     /// Directory entry `i`.
     pub fn dirent(&self, i: u32) -> Option<Dirent> {
+        #[cfg(test)]
+        DIRENT_PROBES.set(DIRENT_PROBES.get() + 1);
         let at = i as usize * DIRENT_SIZE;
         let e = self.dirents.get(at..at + DIRENT_SIZE)?;
         Some(Dirent {
@@ -777,7 +778,7 @@ impl<'i> Reader<'i> {
     /// The bytes of a directory entry's name.
     pub fn name(&self, entry: Dirent) -> Option<&[u8]> {
         let at = entry.name_offset as usize;
-        self.names.get(at..at + entry.name_length as usize)
+        self.names.get(at..)?.get(..usize::from(entry.name_length))
     }
 
     /// The extended attributes recorded for an inode, as name and value pairs.
@@ -902,6 +903,92 @@ impl<'i> Reader<'i> {
             let entry = self.dirent(first + i)?;
             Some((self.name(entry)?, entry.inode))
         })
+    }
+
+    /// Validate the directory tree reachable from the root. An image without
+    /// inodes has an empty tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns a malformed-image error for an invalid inode, run or name,
+    /// entries outside strict name order, or a repeated directory or entry record.
+    pub fn check_tree(&self) -> Result<()> {
+        if self.superblock.inode_count == 0 {
+            return Ok(());
+        }
+        let root = self.root();
+        let node = self
+            .inode(root)
+            .filter(|n| n.file_type() == Some(FileType::Directory))
+            .ok_or(Error::Malformed {
+                detail: "root inode is not a directory",
+            })?;
+        let record_count = self.dirents.len() / DIRENT_SIZE;
+        let mut seen_records = vec![0u64; record_count.div_ceil(64)];
+        let mut seen_dirs = vec![0u64; (self.superblock.inode_count as usize).div_ceil(64)];
+        seen_dirs[root as usize / 64] |= 1u64 << (root % 64);
+        let mut pending = vec![(node.payload, node.size)];
+        while let Some((first, count)) = pending.pop() {
+            let bad_run = || Error::Malformed {
+                detail: "directory run lies outside the entry table",
+            };
+            let end = first
+                .checked_add(count)
+                .filter(|&end| end <= record_count as u64)
+                .ok_or_else(bad_run)?;
+            u32::try_from(count).map_err(|_| bad_run())?;
+            let mut previous = None;
+            for index in first..end {
+                let index = u32::try_from(index).map_err(|_| bad_run())?;
+                let word = &mut seen_records[index as usize / 64];
+                let bit = 1u64 << (index % 64);
+                if *word & bit != 0 {
+                    return Err(Error::Malformed {
+                        detail: "directory entry record reached more than once",
+                    });
+                }
+                *word |= bit;
+                let entry = self.dirent(index).ok_or_else(bad_run)?;
+                let name = self.name(entry).ok_or(Error::Malformed {
+                    detail: "directory entry name lies outside the name table",
+                })?;
+                let child = entry.inode;
+                let invalid = match name {
+                    b"" => Some("empty directory entry name"),
+                    b"." | b".." => Some("directory entry name is . or .."),
+                    _ if name.contains(&b'/') => Some("directory entry name contains /"),
+                    _ if name.contains(&0) => Some("directory entry name contains a zero byte"),
+                    _ => None,
+                };
+                if let Some(detail) = invalid {
+                    return Err(Error::Malformed { detail });
+                }
+                if previous.is_some_and(|p: &[u8]| p >= name) {
+                    return Err(Error::Malformed {
+                        detail: "directory entry names are not strictly ascending",
+                    });
+                }
+                previous = Some(name);
+                let child_node = self
+                    .inode(child)
+                    .filter(|n| n.file_type().is_some())
+                    .ok_or(Error::Malformed {
+                        detail: "directory entry refers to an invalid inode",
+                    })?;
+                if child_node.file_type() == Some(FileType::Directory) {
+                    let word = &mut seen_dirs[child as usize / 64];
+                    let bit = 1u64 << (child % 64);
+                    if *word & bit != 0 {
+                        return Err(Error::Malformed {
+                            detail: "directory inode reached more than once",
+                        });
+                    }
+                    *word |= bit;
+                    pending.push((child_node.payload, child_node.size));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Read a whole file.
@@ -2544,6 +2631,249 @@ mod read_tests {
             ],
             names: NAMES.to_vec(),
         }
+    }
+
+    fn tree(rows: &[(u32, &[u8], u32, u32)]) -> Fs {
+        let mut f = fs();
+        f.extents.clear();
+        f.stream.clear();
+        let empty_dir = Inode {
+            size: 0,
+            ..f.inodes[0]
+        };
+        let last = rows
+            .iter()
+            .map(|&(parent, _, child, _)| parent.max(child))
+            .max()
+            .unwrap_or(0);
+        f.inodes = vec![empty_dir; last as usize + 1];
+        f.dirents.clear();
+        f.names.clear();
+        for &(parent, name, child, mode) in rows {
+            let dir = &mut f.inodes[parent as usize];
+            if dir.size == 0 {
+                dir.payload = f.dirents.len() as u64;
+            }
+            assert_eq!(dir.payload + dir.size, f.dirents.len() as u64);
+            dir.size += 1;
+            f.inodes[child as usize].mode = mode;
+            f.dirents.push(Dirent {
+                inode: child,
+                name_offset: u32::try_from(f.names.len()).unwrap(),
+                name_length: u16::try_from(name.len()).unwrap(),
+            });
+            f.names.extend_from_slice(name);
+        }
+        f
+    }
+
+    fn tree_image(rows: &[(u32, &[u8], u32, u32)]) -> Image<'static> {
+        let bytes = tree(rows).build();
+        let len = bytes.len() as u64;
+        Image::new(bytes, 0, len).unwrap()
+    }
+
+    #[test]
+    fn entries_follow_three_directory_levels() {
+        let img = tree_image(&[
+            (0, b"a", 1, S_IFDIR),
+            (1, b"b", 2, S_IFDIR),
+            (2, b"c", 3, S_IFDIR),
+        ]);
+        let reader = img.reader().unwrap();
+        for (parent, name) in [b"a", b"b", b"c"].into_iter().enumerate() {
+            assert_eq!(
+                reader.entries(parent as u32).collect::<Vec<_>>(),
+                [(name.as_slice(), parent as u32 + 1)]
+            );
+        }
+        assert_eq!(reader.entries(3).count(), 0);
+    }
+
+    fn assert_tree_refused(rows: &[(u32, &[u8], u32, u32)]) {
+        let image = tree_image(rows);
+        assert!(matches!(
+            image.reader().unwrap().check_tree(),
+            Err(Error::Malformed { .. })
+        ));
+    }
+
+    fn check_fixture(f: &Fs) -> Result<()> {
+        let bytes = f.build();
+        let len = bytes.len() as u64;
+        Image::new(bytes, 0, len)
+            .unwrap()
+            .reader()
+            .unwrap()
+            .check_tree()
+    }
+
+    fn directories_with_shared_records(second_start: u64) -> Fs {
+        let mut f = tree(&[
+            (0, b"a", 1, S_IFDIR),
+            (0, b"b", 2, S_IFDIR),
+            (1, b"x", 3, S_IFREG),
+            (1, b"y", 3, S_IFREG),
+            (2, b"z", 3, S_IFREG),
+        ]);
+        f.inodes[2].payload = second_start;
+        f.inodes[2].size = 2;
+        f
+    }
+
+    #[test]
+    fn check_tree_refuses_identical_directory_runs() {
+        assert!(matches!(
+            check_fixture(&directories_with_shared_records(2)),
+            Err(Error::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    fn check_tree_refuses_runs_sharing_one_record() {
+        assert!(matches!(
+            check_fixture(&directories_with_shared_records(3)),
+            Err(Error::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    fn check_tree_reads_shared_records_at_most_once() {
+        let names: Vec<_> = (0..128).map(|i| format!("n{i:03}")).collect();
+        let mut rows = Vec::new();
+        for (i, name) in names.iter().take(32).enumerate() {
+            rows.push((0, name.as_bytes(), i as u32 + 1, S_IFDIR));
+        }
+        for name in &names {
+            rows.push((1, name.as_bytes(), 33, S_IFREG));
+        }
+        let mut f = tree(&rows);
+        for i in 2..=32 {
+            f.inodes[i] = f.inodes[1];
+        }
+        DIRENT_PROBES.set(0);
+        let result = check_fixture(&f);
+        let probes = DIRENT_PROBES.get();
+        assert!(
+            probes <= f.dirents.len(),
+            "{probes} reads of {} records",
+            f.dirents.len()
+        );
+        assert!(matches!(result, Err(Error::Malformed { .. })));
+    }
+
+    #[test]
+    fn check_tree_refuses_a_run_one_record_too_long() {
+        let mut f = tree(&[(0, b"ab", 1, S_IFREG)]);
+        f.inodes[0].size += 1;
+        assert!(matches!(check_fixture(&f), Err(Error::Malformed { .. })));
+    }
+
+    #[test]
+    fn check_tree_refuses_an_overflowing_run() {
+        let mut f = tree(&[(0, b"ab", 1, S_IFREG)]);
+        f.inodes[0].payload = u64::MAX;
+        f.inodes[0].size = u64::MAX;
+        assert!(matches!(check_fixture(&f), Err(Error::Malformed { .. })));
+    }
+
+    #[test]
+    fn check_tree_refuses_a_name_starting_outside_the_table() {
+        let mut f = tree(&[(0, b"ab", 1, S_IFREG)]);
+        f.dirents[0].name_offset = u32::MAX;
+        assert!(matches!(check_fixture(&f), Err(Error::Malformed { .. })));
+    }
+
+    #[test]
+    fn check_tree_refuses_a_name_ending_outside_the_table() {
+        let mut f = tree(&[(0, b"ab", 1, S_IFREG)]);
+        f.dirents[0].name_offset = 1;
+        assert!(matches!(check_fixture(&f), Err(Error::Malformed { .. })));
+    }
+
+    #[test]
+    fn check_tree_accepts_an_image_without_inodes() {
+        let mut f = tree(&[]);
+        f.inodes.clear();
+        check_fixture(&f).unwrap();
+    }
+
+    #[test]
+    fn check_tree_refuses_parent_component() {
+        assert_tree_refused(&[(0, b"..", 1, S_IFREG)]);
+    }
+
+    #[test]
+    fn check_tree_refuses_slash() {
+        assert_tree_refused(&[(0, b"a/b", 1, S_IFREG)]);
+    }
+
+    #[test]
+    fn check_tree_refuses_empty_name() {
+        assert_tree_refused(&[(0, b"", 1, S_IFREG)]);
+    }
+
+    #[test]
+    fn check_tree_refuses_dot() {
+        assert_tree_refused(&[(0, b".", 1, S_IFREG)]);
+    }
+
+    #[test]
+    fn check_tree_refuses_nul() {
+        assert_tree_refused(&[(0, b"a\0b", 1, S_IFREG)]);
+    }
+
+    #[test]
+    fn check_tree_refuses_duplicate_names() {
+        assert_tree_refused(&[(0, b"x", 1, S_IFREG), (0, b"x", 2, S_IFREG)]);
+    }
+
+    #[test]
+    fn check_tree_refuses_unsorted_names() {
+        assert_tree_refused(&[(0, b"z", 1, S_IFREG), (0, b"a", 2, S_IFREG)]);
+    }
+
+    #[test]
+    fn check_tree_refuses_symlink_and_directory_with_one_name() {
+        assert_tree_refused(&[(0, b"x", 1, S_IFLNK), (0, b"x", 2, S_IFDIR)]);
+    }
+
+    #[test]
+    fn check_tree_refuses_directory_cycle() {
+        assert_tree_refused(&[
+            (0, b"a", 1, S_IFDIR),
+            (1, b"b", 2, S_IFDIR),
+            (2, b"c", 1, S_IFDIR),
+        ]);
+    }
+
+    #[test]
+    fn check_tree_refuses_entry_back_to_root() {
+        assert_tree_refused(&[(0, b"root", 0, S_IFDIR)]);
+    }
+
+    #[test]
+    fn check_tree_refuses_directory_with_two_parents() {
+        assert_tree_refused(&[
+            (0, b"a", 1, S_IFDIR),
+            (0, b"b", 2, S_IFDIR),
+            (1, b"x", 3, S_IFDIR),
+            (2, b"x", 3, S_IFDIR),
+        ]);
+    }
+
+    #[test]
+    fn check_tree_accepts_a_hundred_thousand_nested_directories() {
+        let rows: Vec<_> = (0..100_000)
+            .map(|parent| (parent, b"d".as_slice(), parent + 1, S_IFDIR))
+            .collect();
+        let image = tree_image(&rows);
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || image.reader().unwrap().check_tree().unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     fn expected_beta() -> Vec<u8> {

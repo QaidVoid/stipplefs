@@ -423,7 +423,11 @@ A reader SHALL reject the section unless `set_starts` increases, ends at
 ## Directory entries and names
 
 A directory's entries occupy a contiguous run of the directory entry table,
-sorted by name, compared as byte strings.
+in strictly ascending byte order by name. Each name SHALL be distinct within its directory.
+The run SHALL lie wholly within the entry table. The runs of two directories SHALL
+share no record. When traversing from the root, each reachable directory SHALL be
+visited exactly once. No entry SHALL refer to the root. An image with no inodes
+represents an empty tree.
 
 | Offset | Size | Field |
 |---|---|---|
@@ -433,8 +437,8 @@ sorted by name, compared as byte strings.
 | 10 | 2 | reserved |
 
 Sorting is by unsigned byte value, so lookup is a binary search. Names are raw
-bytes and SHALL NOT contain `0x00` or `/`. The name table is a concatenation of
-name bytes with no separators and no terminators.
+bytes. A name SHALL NOT be empty, equal to `.` or `..`, or contain `0x00` or `/`. The name table is a concatenation of
+name bytes with no separators and no terminators. Each entry's name SHALL lie wholly within that table.
 
 ## Dictionaries
 

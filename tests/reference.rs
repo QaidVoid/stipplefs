@@ -9,7 +9,7 @@
 
 #![cfg(all(feature = "read", feature = "write", feature = "zstd"))]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use stipplefs::write::{Builder, Node, Options};
 
 fn u16at(b: &[u8], at: usize) -> u16 {
@@ -253,17 +253,27 @@ impl Reference {
         out
     }
 
-    fn children(&self, ino: u32) -> BTreeMap<Vec<u8>, u32> {
+    fn children(&self, ino: u32, seen_records: &mut BTreeSet<u64>) -> BTreeMap<Vec<u8>, u32> {
         let (size, payload, ..) = self.inode(ino);
         let dirents = self.section(1);
         let names = self.section(2);
-        let mut out = BTreeMap::new();
-        for i in 0..size {
-            let at = (payload + i) as usize * 12;
+        let mut out = BTreeMap::<Vec<u8>, u32>::new();
+        let end = payload.checked_add(size).unwrap();
+        assert!(end <= (dirents.len() / 12) as u64);
+        for index in payload..end {
+            assert!(seen_records.insert(index), "shared directory entry record");
+            let at = usize::try_from(index).unwrap() * 12;
             let child = u32at(dirents, at);
             let no = u32at(dirents, at + 4) as usize;
             let nl = u16at(dirents, at + 8) as usize;
-            out.insert(names[no..no + nl].to_vec(), child);
+            let name = &names[no..][..nl];
+            assert!(!matches!(name, b"" | b"." | b".."));
+            assert!(!name.contains(&0) && !name.contains(&b'/'));
+            assert!(
+                out.last_key_value()
+                    .is_none_or(|(prev, _)| prev.as_slice() < name)
+            );
+            out.insert(name.to_vec(), child);
         }
         out
     }
@@ -331,20 +341,33 @@ fn random_tree(seed: u64, opts: Options) -> (Vec<u8>, BTreeMap<Vec<u8>, Vec<u8>>
     (b.build().unwrap(), expected)
 }
 
-fn walk(r: &Reference, ino: u32, prefix: Vec<u8>, out: &mut BTreeMap<Vec<u8>, u32>) {
-    for (name, child) in r.children(ino) {
-        let mut p = prefix.clone();
-        if !p.is_empty() {
-            p.push(b'/');
-        }
-        p.extend_from_slice(&name);
-        let (_, _, _, mode, ..) = r.inode(child);
-        if mode & 0o170000 == 0o040000 {
-            walk(r, child, p, out);
-        } else {
-            out.insert(p, child);
+fn files_by_path(r: &Reference) -> BTreeMap<Vec<u8>, u32> {
+    let mut files = BTreeMap::new();
+    if r.inode_count == 0 {
+        return files;
+    }
+    let root = u32at(&r.image, 48);
+    assert_eq!(r.inode(root).3 & 0o170000, 0o040000);
+    let mut seen_dirs = BTreeSet::from([root]);
+    let mut seen_records = BTreeSet::new();
+    let mut pending = vec![(root, Vec::new())];
+    while let Some((dir, prefix)) = pending.pop() {
+        for (name, child) in r.children(dir, &mut seen_records) {
+            let mut path = prefix.clone();
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend_from_slice(&name);
+            let (_, _, _, mode, ..) = r.inode(child);
+            if mode & 0o170000 == 0o040000 {
+                assert!(seen_dirs.insert(child), "repeated directory");
+                pending.push((child, path));
+            } else {
+                files.insert(path, child);
+            }
         }
     }
+    files
 }
 
 #[test]
@@ -364,8 +387,7 @@ fn the_reference_reader_agrees_with_the_real_one() {
         let img = stipplefs::read::Image::new(image.clone(), 0, image.len() as u64).unwrap();
         let fast = img.reader().unwrap();
 
-        let mut found = BTreeMap::new();
-        walk(&reference, 0, Vec::new(), &mut found);
+        let found = files_by_path(&reference);
         assert_eq!(
             found.keys().cloned().collect::<Vec<_>>(),
             expected.keys().cloned().collect::<Vec<_>>(),
@@ -435,8 +457,7 @@ fn every_writer_option_combination_round_trips() {
                                 };
                                 let (image, expected) = random_tree(9, opts);
                                 let reference = Reference::open(image.clone());
-                                let mut found = BTreeMap::new();
-                                walk(&reference, 0, Vec::new(), &mut found);
+                                let found = files_by_path(&reference);
                                 for (path, ino) in &found {
                                     assert_eq!(
                                         &reference.read_file(*ino),

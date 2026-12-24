@@ -681,7 +681,7 @@ pub struct Reader<'i> {
     runs: std::sync::Mutex<[Run; RUN_SLOTS]>,
     metrics: crate::metrics::Metrics,
     #[cfg(feature = "zstd")]
-    dictionary: Option<zstd::dict::DecoderDictionary<'static>>,
+    dictionary: Option<zstd::zstd_safe::DDict<'static>>,
 }
 
 // Thread-local counters keep concurrent tests from inflating each other's probe counts.
@@ -1303,6 +1303,32 @@ impl<'i> Reader<'i> {
         Ok(())
     }
 
+    #[cfg(feature = "zstd")]
+    fn decompress_with_dictionary(&self, stored: &[u8], decoded_length: usize) -> Result<Vec<u8>> {
+        use zstd::zstd_safe::{DCtx, get_error_name};
+
+        let failed = |code| std::io::Error::other(get_error_name(code));
+        let dictionary = self.dictionary.as_ref().ok_or(Error::Malformed {
+            detail: "a block uses the image dictionary but none is present",
+        })?;
+        let mut context = self.phase(
+            |m| &m.dctx_ns,
+            || {
+                let mut context = DCtx::try_create().ok_or(std::io::ErrorKind::OutOfMemory)?;
+                context.ref_ddict(dictionary).map_err(failed)?;
+                Ok::<_, std::io::Error>(context)
+            },
+        )?;
+        self.phase(
+            |m| &m.decode_ns,
+            || {
+                let mut out = Vec::with_capacity(decoded_length);
+                context.decompress(&mut out, stored).map_err(failed)?;
+                Ok(out)
+            },
+        )
+    }
+
     /// Fetch, verify and decode one block's stored bytes.
     fn decode(&self, e: BlockEntry) -> Result<Vec<u8>> {
         let region = self.region;
@@ -1354,19 +1380,7 @@ impl<'i> Reader<'i> {
                 });
             }
             #[cfg(feature = "zstd")]
-            Codec::ZstdDict => {
-                let dict = self.dictionary.as_ref().ok_or(Error::Malformed {
-                    detail: "a block uses the image dictionary but none is present",
-                })?;
-                let mut d = self.phase(
-                    |m| &m.dctx_ns,
-                    || zstd::bulk::Decompressor::with_prepared_dictionary(dict),
-                )?;
-                self.phase(
-                    |m| &m.decode_ns,
-                    || d.decompress(&raw, e.decoded_length as usize),
-                )?
-            }
+            Codec::ZstdDict => self.decompress_with_dictionary(&raw, e.decoded_length as usize)?,
             #[cfg(not(feature = "zstd"))]
             Codec::ZstdDict => {
                 return Err(Error::UnsupportedCodec {
@@ -1375,17 +1389,7 @@ impl<'i> Reader<'i> {
             }
             #[cfg(feature = "zstd")]
             Codec::ZstdDictBcj => {
-                let dict = self.dictionary.as_ref().ok_or(Error::Malformed {
-                    detail: "a block uses the image dictionary but none is present",
-                })?;
-                let mut d = self.phase(
-                    |m| &m.dctx_ns,
-                    || zstd::bulk::Decompressor::with_prepared_dictionary(dict),
-                )?;
-                let mut out = self.phase(
-                    |m| &m.decode_ns,
-                    || d.decompress(&raw, e.decoded_length as usize),
-                )?;
+                let mut out = self.decompress_with_dictionary(&raw, e.decoded_length as usize)?;
                 self.phase(|m| &m.decode_ns, || crate::bcj::decode(&mut out));
                 out
             }
@@ -1542,7 +1546,11 @@ impl<'a> Image<'a> {
                     }
                     None
                 } else {
-                    Some(zstd::dict::DecoderDictionary::copy(&dictionary))
+                    Some(zstd::zstd_safe::DDict::try_create(&dictionary).ok_or(
+                        Error::Malformed {
+                            detail: "zstd cannot load the image dictionary",
+                        },
+                    )?)
                 }
             },
         })
@@ -3554,6 +3562,17 @@ mod dictionary_tests {
         let a = stored_total(&with_dict.build());
         let b = stored_total(&plain.build());
         assert!(a < b, "dictionary should shrink stored bytes: {a} vs {b}");
+    }
+
+    #[test]
+    fn a_dictionary_zstd_cannot_load_is_refused() {
+        let mut f = base_fs();
+        let mut dictionary = 0xec30_a437u32.to_le_bytes().to_vec();
+        dictionary.resize(256, 0xff);
+        f.dictionary = Some(dictionary);
+        let bytes = f.build();
+        let img = Image::new(bytes.as_slice(), 0, bytes.len() as u64).unwrap();
+        assert!(matches!(img.reader(), Err(Error::Malformed { .. })));
     }
 
     #[test]

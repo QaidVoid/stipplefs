@@ -117,6 +117,14 @@ fn build_check_and_extract_reproduce_the_tree() {
     assert!(report.contains("verified"), "report was: {report}");
 
     let dest = s.path("out");
+    let parent_entries = || -> std::collections::BTreeSet<_> {
+        std::fs::read_dir(&s.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    };
+    let mut expected = parent_entries();
+    expected.insert(dest.file_name().unwrap().to_owned());
     let extracted = Command::new(ST)
         .args(["extract"])
         .arg(&img)
@@ -129,11 +137,220 @@ fn build_check_and_extract_reproduce_the_tree() {
         String::from_utf8_lossy(&extracted.stderr)
     );
 
+    assert_eq!(parent_entries(), expected);
     assert_eq!(
         collect(&src),
         collect(&dest),
         "extracted tree differs from the source"
     );
+}
+
+#[test]
+fn a_parent_component_is_refused_before_extraction_writes() {
+    use stipplefs::format::SectionKind;
+
+    let s = Scratch::new("parent-component");
+    let src = s.path("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("ab"), b"").unwrap();
+    let img = s.path("tree.stipple");
+    assert!(
+        build_image(&src, &img, &["--no-compress-metadata"])
+            .status
+            .success()
+    );
+    let section = stipplefs::read::Image::open(&img)
+        .unwrap()
+        .superblock()
+        .section(SectionKind::Names);
+    let mut bytes = std::fs::read(&img).unwrap();
+    let start = usize::try_from(section.offset).unwrap();
+    let end = start + usize::try_from(section.size).unwrap() - 8;
+    assert_eq!(&bytes[start..end], b"ab");
+    bytes[start..end].copy_from_slice(b"..");
+    let digest = twox_hash::XxHash3_64::oneshot(&bytes[start..end]);
+    bytes[end..end + 8].copy_from_slice(&digest.to_le_bytes());
+    std::fs::write(&img, bytes).unwrap();
+
+    let dest = s.path("out");
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join("a"), b"keep").unwrap();
+    let before = collect(&s.0);
+    let check = Command::new(ST).arg("check").arg(&img).output().unwrap();
+    let assert_refused = |output: std::process::Output| {
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("directory entry name is . or .."),
+            "{stderr}"
+        );
+        assert_eq!(collect(&s.0), before);
+    };
+    assert_refused(check);
+    for args in [&[][..], &["--subtree", "unrelated"]] {
+        let output = Command::new(ST)
+            .arg("extract")
+            .arg(&img)
+            .arg(&dest)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_refused(output);
+    }
+}
+
+// Encode the chain directly so constructing the fixture needs no recursive writer walk.
+fn directory_chain(inode_count: u32) -> Vec<u8> {
+    use stipplefs::format::{
+        Codec, MAGIC, S_IFDIR, SUPERBLOCK_SIZE, SectionKind, Superblock, VERSION_MAJOR,
+        VERSION_MINOR,
+    };
+    use twox_hash::XxHash3_64;
+
+    let mut image = vec![0; SUPERBLOCK_SIZE];
+    image[..8].copy_from_slice(&MAGIC);
+    image[8..10].copy_from_slice(&VERSION_MAJOR.to_le_bytes());
+    image[10..12].copy_from_slice(&VERSION_MINOR.to_le_bytes());
+    image[14..16].copy_from_slice(&Codec::Stored.bit().to_le_bytes());
+    image[32..36].copy_from_slice(&4096u32.to_le_bytes());
+    image[36..40].copy_from_slice(&inode_count.to_le_bytes());
+
+    if inode_count > 0 {
+        let count = inode_count as usize;
+        let mut inodes = vec![1, 4, 1, 1, 0, 0, 1, 0];
+        inodes.resize(16, 0);
+        inodes.extend(std::iter::repeat_n(1, count - 1));
+        inodes.push(0);
+        let mut entries = Vec::new();
+        for i in 0..inode_count {
+            inodes.extend_from_slice(&i.to_le_bytes());
+            if i + 1 < inode_count {
+                entries.extend_from_slice(&(i + 1).to_le_bytes());
+                entries.extend_from_slice(&0u32.to_le_bytes());
+                entries.extend_from_slice(&1u16.to_le_bytes());
+                entries.extend_from_slice(&0u16.to_le_bytes());
+            }
+        }
+        inodes.extend(std::iter::repeat_n(0, count));
+        inodes.extend(std::iter::repeat_n(1, count));
+        inodes.extend(std::iter::repeat_n(0, count));
+        let mut attrs = (S_IFDIR | 0o755).to_le_bytes().to_vec();
+        attrs.resize(12, 0);
+        for (kind, section) in [
+            (SectionKind::Inodes, inodes),
+            (SectionKind::Dirents, entries),
+            (SectionKind::Names, vec![b'd']),
+            (SectionKind::Attributes, attrs),
+        ] {
+            let offset = image.len() as u64;
+            let size = section.len() as u64 + 8;
+            let descriptor = 56 + 16 * kind as usize;
+            image[descriptor..descriptor + 8].copy_from_slice(&offset.to_le_bytes());
+            image[descriptor + 8..descriptor + 16].copy_from_slice(&size.to_le_bytes());
+            image.extend_from_slice(&section);
+            image.extend_from_slice(&XxHash3_64::oneshot(&section).to_le_bytes());
+            image.resize(image.len().next_multiple_of(4096), 0);
+        }
+    }
+    let len = image.len() as u64;
+    image[16..24].copy_from_slice(&len.to_le_bytes());
+    let digest = XxHash3_64::oneshot(&image[..Superblock::CHECKSUM_OFFSET]);
+    image[Superblock::CHECKSUM_OFFSET..SUPERBLOCK_SIZE].copy_from_slice(&digest.to_le_bytes());
+    image
+}
+
+#[test]
+fn check_visits_fifty_thousand_nested_directories() {
+    let s = Scratch::new("deep-check");
+    let img = s.path("tree.stipple");
+    std::fs::write(&img, directory_chain(50_001)).unwrap();
+    let output = Command::new(ST).arg("check").arg(&img).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.split_whitespace().eq(["directories", "50000"]))
+    );
+}
+
+#[test]
+fn an_image_without_inodes_is_an_empty_tree() {
+    let s = Scratch::new("empty-tree");
+    let img = s.path("tree.stipple");
+    std::fs::write(&img, directory_chain(0)).unwrap();
+    let check = Command::new(ST).arg("check").arg(&img).output().unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&check.stdout)
+            .lines()
+            .any(|line| line.split_whitespace().eq(["directories", "0"]))
+    );
+    let dest = s.path("out");
+    std::fs::create_dir(&dest).unwrap();
+    let out = Command::new(ST)
+        .arg("extract")
+        .arg(&img)
+        .arg(&dest)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(collect(&dest).is_empty());
+    let bench = Command::new(ST).arg("bench").arg(&img).output().unwrap();
+    assert_eq!(bench.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bench.stderr).contains("no files of at least"));
+}
+
+#[test]
+fn extracting_a_deep_tree_reports_the_host_path_limit() {
+    use stipplefs::write::{Builder, Node, Options};
+
+    let s = Scratch::new("deep");
+    let img = s.path("deep.stipple");
+    let bytes = std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(|| {
+            let mut b = Builder::new(Options::default()).unwrap();
+            let path = vec!["d"; 2100].join("/");
+            b.insert(
+                path.as_bytes(),
+                Node::Directory {
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                },
+            )
+            .unwrap();
+            b.build().unwrap()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    std::fs::write(&img, bytes).unwrap();
+
+    let dest = s.path("out");
+    let out = Command::new(ST)
+        .arg("extract")
+        .arg(&img)
+        .arg(&dest)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(message.contains(&*dest.to_string_lossy()), "{message}");
+    let reason = std::io::Error::from_raw_os_error(libc::ENAMETOOLONG).to_string();
+    assert!(message.contains(&reason), "{message}");
 }
 
 #[test]

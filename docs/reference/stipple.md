@@ -28,7 +28,7 @@ stipple <COMMAND> [OPTIONS]
 stipple check <PATH>
 ```
 
-Prints the superblock fields, each section's size and position, the count of every kind of entry, and how much of the image metadata takes up. Then it reads every file and verifies every digest, and reports the throughput. A damaged image fails with an error naming what did not match.
+Prints the superblock fields, each section's size and position, the count of every kind of entry, and how much of the image metadata takes up. It checks directory names, their order and the links between directories. Then it reads every file and verifies every digest, and reports the throughput. A damaged image fails with an error naming what did not match.
 
 ## mount
 
@@ -52,7 +52,7 @@ Mounts the image read-only and serves it until the mountpoint is unmounted. An i
 stipple extract <PATH> <DESTINATION>
 ```
 
-Writes the tree into `DESTINATION`, creating it if needed. Regular files, directories, symbolic links, named pipes, sockets and devices are recreated with their permissions, modification times and extended attributes, and names that share an inode in the image become hard links again. Names are written byte for byte, whatever their encoding. Ownership is left to the user running the extraction, and creating devices needs the privileges `mknod` needs.
+Checks the entire directory tree before writing into `DESTINATION`, even when extracting a subtree. An invalid name, a directory with unsorted or duplicate names, or a directory reached twice makes extraction fail before the destination changes. Regular files, directories, symbolic links, named pipes, sockets and devices are recreated with their permissions, modification times and extended attributes, and names that share an inode in the image become hard links again. Names are written byte for byte, whatever their encoding. Ownership is left to the user running the extraction, and creating devices needs the privileges `mknod` needs.
 
 | Option | Meaning |
 |---|---|
@@ -64,7 +64,7 @@ Writes the tree into `DESTINATION`, creating it if needed. Regular files, direct
 stipple bench <PATH>
 ```
 
-Picks random reads across the image's files and times them through the library, once from a cold cache and once again warm. Reports how long the image took to open and to serve its first read, then the throughput and the 50th, 90th and 99th percentile latency of each pass.
+Checks the directory tree first and refuses the same invalid trees as `stipple check` and `stipple extract`. Picks random reads across the image's files and times them through the library, once from a cold cache and once again warm. Reports how long the image took to open and to serve its first read, then the throughput and the 50th, 90th and 99th percentile latency of each pass.
 
 | Option | Default | Meaning |
 |---|---|---|

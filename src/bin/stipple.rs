@@ -233,16 +233,20 @@ fn restore_mtime(at: &Path, seconds: u64) -> Result<(), String> {
 
 fn walk(
     r: &Reader<'_>,
-    ino: u32,
-    prefix: &Path,
     visit: &mut impl FnMut(&Path, u32) -> Result<(), String>,
 ) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
-    let children: Vec<(&[u8], u32)> = r.entries(ino).collect();
-    for (name, child) in children {
-        let path = prefix.join(std::ffi::OsStr::from_bytes(name));
-        visit(&path, child)?;
-        walk(r, child, &path, visit)?;
+    let mut path = PathBuf::new();
+    let mut stack = vec![r.entries(r.root())];
+    while let Some(entries) = stack.last_mut() {
+        if let Some((name, child)) = entries.next() {
+            path.push(std::ffi::OsStr::from_bytes(name));
+            visit(&path, child)?;
+            stack.push(r.entries(child));
+        } else {
+            stack.pop();
+            path.pop();
+        }
     }
     Ok(())
 }
@@ -257,6 +261,7 @@ fn check(located: Located) -> Result<(), String> {
         .reader_with_budget(budget)
         .map_err(|e| e.to_string())?;
 
+    reader.check_tree().map_err(|e| e.to_string())?;
     let mut files = 0u64;
     let mut dirs = 0u64;
     let mut links = 0u64;
@@ -267,7 +272,7 @@ fn check(located: Located) -> Result<(), String> {
     let mut bytes = 0u64;
     let mut checked = 0u64;
     let t_verify = std::time::Instant::now();
-    walk(&reader, 0, Path::new(""), &mut |_, ino| {
+    walk(&reader, &mut |_, ino| {
         let node = reader.inode(ino).ok_or("inode out of range")?;
         match node.file_type() {
             Some(FileType::Directory) => dirs += 1,
@@ -365,6 +370,7 @@ fn extract(located: Located, destination: PathBuf, subtree: Option<String>) -> R
     let reader = image
         .reader_with_budget(budget)
         .map_err(|e| e.to_string())?;
+    reader.check_tree().map_err(|e| e.to_string())?;
     let want = subtree.as_deref().map(Path::new);
 
     let mut wrote = 0u64;
@@ -375,7 +381,7 @@ fn extract(located: Located, destination: PathBuf, subtree: Option<String>) -> R
     // Where the first name of each hard-linked inode was extracted.
     let mut linked: std::collections::HashMap<u32, PathBuf> = std::collections::HashMap::new();
     let mut buf = vec![0u8; 1 << 20];
-    walk(&reader, 0, Path::new(""), &mut |path, ino| {
+    walk(&reader, &mut |path, ino| {
         if let Some(w) = want
             && !path.starts_with(w)
             && !w.starts_with(path)
@@ -611,8 +617,9 @@ fn bench(located: Located, reads: usize, read_size: usize, seed: u64) -> Result<
         .map_err(|e| e.to_string())?;
     let open_elapsed = t_open.elapsed();
 
+    reader.check_tree().map_err(|e| e.to_string())?;
     let mut files: Vec<(u32, u64)> = Vec::new();
-    walk(&reader, 0, Path::new(""), &mut |_, ino| {
+    walk(&reader, &mut |_, ino| {
         if let Some(node) = reader.inode(ino)
             && node.file_type() == Some(FileType::Regular)
             && node.size >= read_size as u64

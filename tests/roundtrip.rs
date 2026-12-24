@@ -55,6 +55,76 @@ fn lookup(r: &Reader<'_>, dir: u32, name: &[u8]) -> Option<u32> {
 }
 
 #[test]
+fn insert_refuses_a_parent_component_before_creating_directories() {
+    let mut builder = Builder::new(Options::default()).unwrap();
+    let before = builder.counts();
+    let result = builder.insert(b"a/../b", file(b""));
+    assert!(matches!(
+        result,
+        Err(stipplefs::error::Error::Malformed { .. })
+    ));
+    assert_eq!(builder.counts(), before);
+}
+
+#[test]
+fn insert_refuses_a_dot_component_before_creating_directories() {
+    let mut builder = Builder::new(Options::default()).unwrap();
+    let before = builder.counts();
+    let result = builder.insert(b"a/./b", file(b""));
+    assert!(matches!(
+        result,
+        Err(stipplefs::error::Error::Malformed { .. })
+    ));
+    assert_eq!(builder.counts(), before);
+}
+
+#[test]
+fn insert_ignores_empty_path_components() {
+    let mut builder = Builder::new(Options::default()).unwrap();
+    builder.insert(b"/a//b/", file(b"contents")).unwrap();
+    let bytes = builder.build().unwrap();
+    let len = bytes.len() as u64;
+    let image = Image::new(bytes, 0, len).unwrap();
+    let reader = image.reader().unwrap();
+    let ino = reader
+        .lookup(reader.lookup(reader.root(), b"a").unwrap(), b"b")
+        .unwrap();
+    assert_eq!(reader.read_all(ino).unwrap(), b"contents");
+}
+
+#[test]
+fn check_tree_accepts_files_links_directories_and_a_fifo() {
+    use stipplefs::write::SpecialKind;
+
+    let mut b = Builder::new(Options::default()).unwrap();
+    b.insert(b"dir/sub/file", linked(b"shared", 1)).unwrap();
+    b.insert(b"alias", linked(b"shared", 1)).unwrap();
+    b.insert(
+        b"link",
+        Node::Symlink {
+            target: b"alias".to_vec(),
+            uid: 0,
+            gid: 0,
+        },
+    )
+    .unwrap();
+    b.insert(
+        b"pipe",
+        Node::Special {
+            kind: SpecialKind::Fifo,
+            mode: 0o600,
+            uid: 0,
+            gid: 0,
+        },
+    )
+    .unwrap();
+    let bytes = b.build().unwrap();
+    let len = bytes.len() as u64;
+    let image = Image::new(bytes, 0, len).unwrap();
+    image.reader().unwrap().check_tree().unwrap();
+}
+
+#[test]
 fn a_small_tree_round_trips() {
     let mut b = Builder::new(Options::default()).unwrap();
     let alpha = pattern(300_000, 1);

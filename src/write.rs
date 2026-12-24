@@ -419,7 +419,12 @@ impl Builder {
     /// Add a node at `path`, whose components are separated by `/`.
     ///
     /// Intermediate directories are created with default ownership if they
-    /// have not been added already.
+    /// have not been added already. Empty path components are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a root path, a component containing a zero byte,
+    /// a `.` or `..` component, or a parent that is not a directory.
     pub fn insert(&mut self, path: &[u8], node: Node) -> Result<()> {
         let entry = match node {
             Node::Directory { mode, uid, gid } => Tree::Dir(Dir {
@@ -485,6 +490,11 @@ impl Builder {
         if parts.iter().any(|p| p.contains(&0)) {
             return Err(Error::Malformed {
                 detail: "a name contains a zero byte",
+            });
+        }
+        if parts.iter().any(|&p| matches!(p, b"." | b"..")) {
+            return Err(Error::Malformed {
+                detail: "a path component is . or ..",
             });
         }
         let mut dir = &mut self.root;
@@ -1643,6 +1653,10 @@ impl Builder {
     ///
     /// For a caller that chooses the files itself instead of taking a whole
     /// tree with [`Builder::add_tree`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for the same invalid paths as [`Builder::insert`].
     pub fn insert_file_at(
         &mut self,
         path: &[u8],

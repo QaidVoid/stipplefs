@@ -1,5 +1,7 @@
 //! Opening an image and validating its structure.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::error::{Error, Result};
 use crate::format::{
     ALIGNMENT, ATTR_ENTRY_SIZE, BLOCK_ENTRY_SIZE, BLOCK_ENTRY_SIZE_VARIABLE, Codec, DIRENT_SIZE,
@@ -667,6 +669,7 @@ pub struct Reader<'i> {
     superblock: Superblock,
     region: &'i Region<'i>,
     inodes: SectionData<'i>,
+    tiling_verified: Box<[AtomicU64]>,
     extents: SectionData<'i>,
     dirents: SectionData<'i>,
     names: SectionData<'i>,
@@ -1414,7 +1417,12 @@ impl<'i> Reader<'i> {
                 detail: "read of something that is not a regular file",
             });
         }
-        self.check_tiling(&inode)?;
+        let word = &self.tiling_verified[(ino / 64) as usize];
+        let mask = 1u64 << (ino % 64);
+        if word.load(Ordering::Relaxed) & mask == 0 {
+            self.check_tiling(&inode)?;
+            word.fetch_or(mask, Ordering::Relaxed);
+        }
         if offset >= inode.size {
             return Ok(0);
         }
@@ -1511,6 +1519,9 @@ impl<'a> Image<'a> {
             xattrs,
             widths,
             inodes,
+            tiling_verified: (0..self.superblock.inode_count.div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
             extents,
             dirents,
             names,
@@ -3196,8 +3207,13 @@ mod read_tests {
             let image = f.build();
             let img = Image::new(image.clone(), 0, image.len() as u64).unwrap();
             let r = img.reader().unwrap();
-            let mut buf = vec![0u8; 250];
-            assert!(r.read(2, 0, &mut buf).is_err());
+            assert_eq!(r.read(1, 0, &mut [0]).unwrap(), 1);
+            for _ in 0..2 {
+                assert!(matches!(
+                    r.read(2, 0, &mut [0]),
+                    Err(Error::Malformed { .. })
+                ));
+            }
         }
     }
 
@@ -3239,55 +3255,41 @@ mod read_tests {
     }
 
     #[test]
-    fn resolution_does_not_scan_a_fragmented_file() {
-        let n = 4096u32;
-        let f = Fs {
-            stream: stream(),
-            dictionary: None,
-            codec: Codec::Stored,
-            block_size: 4096,
-            inodes: vec![Inode {
-                size: n as u64,
-                payload: 0,
-                extent_count: n,
-                mode: S_IFREG | 0o644,
-                uid: 0,
-                gid: 0,
-                nlink: 1,
-                mtime: None,
-                xattr: None,
-            }],
-            extents: (0..n)
-                .map(|i| Extent {
-                    stream_offset: i as u64,
-                    file_offset: i as u64,
-                    length: 1,
-                })
-                .collect(),
-            dirents: vec![],
-            names: vec![],
-        };
+    fn random_reads_walk_a_fragmented_files_extents_once() {
+        let count = 50_000u32;
+        let mut f = fs();
+        let ino = 2;
+        f.inodes[ino].size = u64::from(count);
+        f.inodes[ino].extent_count = count;
+        f.extents = (0..count)
+            .map(|i| Extent {
+                stream_offset: u64::from(i) % f.stream.len() as u64,
+                file_offset: u64::from(i),
+                length: 1,
+            })
+            .collect();
         let image = f.build();
-        let img = Image::new(image.clone(), 0, image.len() as u64).unwrap();
+        let img = Image::new(image.as_slice(), 0, image.len() as u64).unwrap();
         let r = img.reader().unwrap();
-
-        let mut buf = [0u8; 1];
-        EXTENT_PROBES.with(|c| c.set(0));
-        assert_eq!(r.read(0, (n - 1) as u64, &mut buf).unwrap(), 1);
-        let probes = EXTENT_PROBES.with(|c| c.get());
-        assert_eq!(buf[0], stream()[(n - 1) as usize]);
-
-        // check_tiling walks the run once; resolution itself must be logarithmic.
-        let budget = n as usize + 2 * (n as f64).log2().ceil() as usize + 8;
-        assert!(
-            probes <= budget,
-            "resolution probed {probes} extents, budget {budget}"
-        );
-        let resolution_only = probes - n as usize;
-        assert!(
-            resolution_only <= 2 * (n as f64).log2().ceil() as usize + 4,
-            "resolution alone probed {resolution_only} extents for {n}"
-        );
+        let inode = r.inode(ino as u32).unwrap();
+        let mut state = 1u32;
+        for read in 0..1000 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let offset = u64::from(state % count);
+            EXTENT_PROBES.set(0);
+            r.locate(&inode, offset).unwrap();
+            let search = EXTENT_PROBES.replace(0);
+            assert!(search <= count.next_power_of_two().ilog2() as usize + 1);
+            let mut buf = [0];
+            assert_eq!(r.read(ino as u32, offset, &mut buf).unwrap(), 1);
+            assert_eq!(buf[0], f.stream[offset as usize % f.stream.len()]);
+            let walk = if read == 0 { count as usize } else { 0 };
+            assert_eq!(
+                EXTENT_PROBES.get(),
+                walk + search,
+                "extent probes on read {read}"
+            );
+        }
     }
 }
 

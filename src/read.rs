@@ -540,6 +540,12 @@ impl<'a> Image<'a> {
             block_size: self.superblock.block_size as u64,
             starts: None,
         };
+        let stream_length = self.superblock.stream_length;
+        if !variable && u64::from(count) != stream_length.div_ceil(index.block_size) {
+            return Err(Error::Malformed {
+                detail: "the fixed block count disagrees with the stream length",
+            });
+        }
         if variable {
             let mut starts = Vec::with_capacity(count as usize);
             let mut at = 0u64;
@@ -570,6 +576,19 @@ impl<'a> Image<'a> {
             if e.decoded_length > self.superblock.block_size {
                 return Err(Error::Malformed {
                     detail: "a block declares a decoded length larger than block_size",
+                });
+            }
+            if !variable {
+                let remaining = stream_length - u64::from(i) * index.block_size;
+                if u64::from(e.decoded_length) != remaining.min(index.block_size) {
+                    return Err(Error::Malformed {
+                        detail: "a fixed block has the wrong decoded length",
+                    });
+                }
+            }
+            if e.stored_length > e.decoded_length {
+                return Err(Error::Malformed {
+                    detail: "a block's stored length exceeds its decoded length",
                 });
             }
             if e.codec.bit() & self.superblock.codec_mask == 0 {
@@ -2525,6 +2544,78 @@ mod section_tests {
     }
 
     #[test]
+    fn stored_bytes_cannot_outnumber_decoded_bytes() {
+        for (flags, codec) in [
+            (0, Codec::Stored),
+            (FLAG_VARIABLE_BLOCKS, Codec::Stored),
+            #[cfg(feature = "zstd")]
+            (0, Codec::Zstd),
+        ] {
+            let mut entry = block_entry(8192, 9, 8, codec);
+            if flags != 0 {
+                entry.extend_from_slice(&0u64.to_le_bytes());
+            }
+            let bytes = Builder {
+                stream_length: 8,
+                flags,
+                codec_mask: Codec::Stored.bit() | codec.bit(),
+                ..Builder::default()
+            }
+            .section(SectionKind::Blocks, entry)
+            .block_count(1)
+            .with_data(vec![0; 17])
+            .build();
+            let image = Image::new(bytes.as_slice(), 0, bytes.len() as u64).unwrap();
+            assert!(matches!(image.reader(), Err(Error::Malformed { .. })));
+        }
+    }
+
+    #[test]
+    fn fixed_blocks_cover_the_stream_exactly() {
+        for (lengths, stream_length, valid) in [
+            (&[][..], 0, true),
+            (&[4096, 1], 4097, true),
+            (&[4096, 4096], 8192, true),
+            (&[4095, 2], 4097, false),
+            (&[4096], 4097, false),
+            (&[4096, 1], 4096, false),
+            (&[4096, 2], 4097, false),
+        ] {
+            let mut builder = Builder {
+                block_size: 4096,
+                block_count: lengths.len() as u32,
+                stream_length,
+                ..Builder::default()
+            };
+            if !lengths.is_empty() {
+                let mut entries = Vec::new();
+                let mut data = Vec::new();
+                for &length in lengths {
+                    entries.extend(block_entry(
+                        8192 + data.len() as u64,
+                        length,
+                        length,
+                        Codec::Stored,
+                    ));
+                    let raw = vec![0; length as usize];
+                    data.extend(&raw);
+                    data.extend(digest(&raw).to_le_bytes());
+                }
+                builder = builder
+                    .section(SectionKind::Blocks, entries)
+                    .with_data(data);
+            }
+            let bytes = builder.build();
+            let image = Image::new(bytes.as_slice(), 0, bytes.len() as u64).unwrap();
+            match image.reader() {
+                Ok(_) => assert!(valid),
+                Err(Error::Malformed { .. }) => assert!(!valid),
+                Err(other) => panic!("{other}"),
+            }
+        }
+    }
+
+    #[test]
     fn metadata_is_borrowed_from_an_in_memory_source() {
         let image = one_block_image();
         let opened = Image::new(image.clone(), 0, image.len() as u64).unwrap();
@@ -3295,6 +3386,25 @@ mod read_tests {
             image.reader().unwrap().read_all(0),
             Err(Error::Malformed { .. })
         ));
+    }
+
+    #[test]
+    fn a_stored_length_of_four_gibibytes_is_refused() {
+        let at = 8192;
+        let stored = u32::MAX - 8;
+        let prefix = Builder {
+            stream_length: 4096,
+            block_count: 1,
+            ..Builder::default()
+        }
+        .section(
+            SectionKind::Blocks,
+            block_entry(at, stored, 4096, Codec::Stored),
+        )
+        .build();
+        let size = (at + u64::from(stored) + 8).next_multiple_of(4096);
+        let image = Cyclic::image(prefix, vec![0; 4096], size);
+        assert!(matches!(image.reader(), Err(Error::Malformed { .. })));
     }
 
     #[cfg(target_pointer_width = "32")]

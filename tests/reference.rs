@@ -83,10 +83,21 @@ impl Reference {
 
         let variable = flags & 2 != 0;
         let entry_size = if variable { 28 } else { 20 };
+        let mut left = u64at(&image, 24);
+        if !variable {
+            let blocks = left.div_ceil(u32at(&image, 32).into());
+            assert_eq!(u64::from(u32at(&image, 44)), blocks);
+        }
         for i in 0..u32at(&image, 44) as usize {
             let at = i * entry_size;
-            assert!(u32at(&sections[4], at + 8) <= u32at(&sections[4], at + 12));
+            let decoded = u32at(&sections[4], at + 12);
+            assert!(u32at(&sections[4], at + 8) <= decoded);
+            if !variable {
+                assert_eq!(u64::from(decoded), left.min(u32at(&image, 32).into()));
+            }
+            left -= u64::from(decoded);
         }
+        assert_eq!(left, 0, "decoded lengths sum to stream_length");
         let starts = variable.then(|| {
             let blocks = &sections[4];
             let mut at = 0u64;
@@ -95,11 +106,6 @@ impl Reference {
                 starts.push(at);
                 at += u32at(blocks, i * entry_size + 12) as u64;
             }
-            assert_eq!(
-                at,
-                u64at(&image, 24),
-                "decoded lengths sum to stream_length"
-            );
             starts
         });
 

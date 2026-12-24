@@ -125,6 +125,27 @@ fn check_tree_accepts_files_links_directories_and_a_fifo() {
 }
 
 #[test]
+fn incompressible_files_round_trip_at_block_boundaries() {
+    let mut b = Builder::new(Options {
+        block_size: 4096,
+        level: 3,
+        ..Options::default()
+    })
+    .unwrap();
+    let files = [1, 4095, 4096, 100_000].map(|size| (size.to_string(), pattern(size, size as u64)));
+    for (name, bytes) in &files {
+        b.insert(name.as_bytes(), file(bytes)).unwrap();
+    }
+    let bytes = b.build().unwrap();
+    let image = Image::new(bytes.as_slice(), 0, bytes.len() as u64).unwrap();
+    let reader = image.reader().unwrap();
+    for (name, expected) in files {
+        let ino = reader.lookup(reader.root(), name.as_bytes()).unwrap();
+        assert_eq!(reader.read_all(ino).unwrap(), expected);
+    }
+}
+
+#[test]
 fn a_small_tree_round_trips() {
     let mut b = Builder::new(Options::default()).unwrap();
     let alpha = pattern(300_000, 1);

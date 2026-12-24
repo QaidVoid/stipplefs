@@ -265,7 +265,8 @@ blocks compress better and cost more to read, and choosing where to sit on that
 curve is the writer's business, not the format's. Because blocks are laid out in stream order at a fixed
 `block_size`, the block holding a stream offset is `offset / block_size`, an
 index rather than a search. Only the final block may have `decoded_length`
-less than `block_size`.
+less than `block_size`. The fixed blocks cover exactly `stream_length` bytes.
+An empty stream has no blocks.
 
 A reader SHALL reject the image unless, for every block: the stored bytes lie
 within `[4096, image_length)`; `decoded_length` is at most `block_size`; and
@@ -273,7 +274,8 @@ within `[4096, image_length)`; `decoded_length` is at most `block_size`; and
 than `decoded_length`, the read SHALL fail and return nothing to the caller.
 
 Each block's stored bytes are followed by an 8-byte `xxh3-64` digest of those
-stored bytes. `stored_length` excludes the digest.
+stored bytes. `stored_length` excludes the digest and SHALL be at most
+`decoded_length`.
 
 ### Variable blocks
 

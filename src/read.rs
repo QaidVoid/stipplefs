@@ -1493,6 +1493,11 @@ impl<'a> Image<'a> {
         let attrs = load(SectionKind::Attributes)?;
         let xattrs = load(SectionKind::ExtendedAttributes)?;
         let extents = load(SectionKind::Extents)?;
+        if u64::from(self.superblock.extent_count) * EXTENT_SIZE as u64 > extents.len() as u64 {
+            return Err(Error::Malformed {
+                detail: "extent section is shorter than extent_count requires",
+            });
+        }
         let dirents = load(SectionKind::Dirents)?;
         let names = load(SectionKind::Names)?;
         let blocks = self.parse_block_index(load(SectionKind::Blocks)?)?;
@@ -3121,6 +3126,29 @@ mod read_tests {
         assert!(r.read(0, 0, &mut buf).is_err());
         assert!(r.read(3, 0, &mut buf).is_err());
         assert!(r.read(99, 0, &mut buf).is_err());
+    }
+
+    fn reader_refuses_extent_count(count: u32) {
+        let mut f = fs();
+        f.extents.resize(10, f.extents[0]);
+        let mut bytes = f.build();
+        bytes[40..44].copy_from_slice(&count.to_le_bytes());
+        super::tests_support::seal(&mut bytes);
+        let img = Image::new(bytes.as_slice(), 0, bytes.len() as u64).unwrap();
+        assert!(
+            matches!(img.reader(), Err(Error::Malformed { .. })),
+            "reader accepted a count of {count} over ten extents"
+        );
+    }
+
+    #[test]
+    fn an_extent_count_larger_than_its_section_is_refused() {
+        reader_refuses_extent_count(1000);
+    }
+
+    #[test]
+    fn the_maximum_extent_count_is_refused_for_a_short_section() {
+        reader_refuses_extent_count(u32::MAX);
     }
 
     #[test]

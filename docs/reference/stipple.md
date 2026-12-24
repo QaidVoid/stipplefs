@@ -19,6 +19,7 @@ stipple <COMMAND> [OPTIONS]
 |---|---|---|
 | `--offset <BYTES>` | `0` | Byte offset of the image within the file. |
 | `--length <BYTES>` | rest of the file | Length of the image in bytes. |
+| `--metadata-limit <BYTES>` | `268435456` (256 MiB) | Maximum total decoded metadata, including the dictionary. Each section must fit in the remaining budget as stored and as decoded. |
 | `--cache-budget <BYTES>` | eight blocks, at least 32 MiB | Bytes of decoded blocks the reader may retain. Cannot be smaller than one block. |
 | `--mmap` | off | Map the image instead of reading it, so blocks are taken in place. |
 

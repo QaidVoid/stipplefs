@@ -27,6 +27,8 @@ let text = reader.read_all(ino)?;
 
 `Image::open` validates the superblock. `reader()` verifies every metadata section once, so later reads never check those digests again. Each block's digest is checked when it is decoded.
 
+By default, a reader accepts up to 256 MiB of decoded metadata in total, including the dictionary. A section's stored and decoded lengths must both fit in the remaining budget. The same limit applies to files, mappings and in-memory images. For a larger tree, call `image.set_metadata_limit(bytes)` before creating the reader, or pass `--metadata-limit <BYTES>` to `stipple`. The error reports the section, its size, the bytes already held and the configured limit.
+
 Paths are byte strings, because file names on Linux are bytes. `resolve` walks a slash-separated path from the root and returns an inode number, or `None` when nothing is there.
 
 ### Reading part of a file

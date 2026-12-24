@@ -89,6 +89,35 @@ fn build_image(src: &Path, out: &Path, extra: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn check_applies_the_metadata_limit() {
+    let s = Scratch::new("metadata-limit");
+    let src = s.path("src");
+    make_tree(&src);
+    let img = s.path("out.stipple");
+    assert!(
+        build_image(&src, &img, &["--no-compress-metadata"])
+            .status
+            .success()
+    );
+    let check = |extra: &[&str]| {
+        Command::new(ST)
+            .arg("check")
+            .args(extra)
+            .arg(&img)
+            .output()
+            .unwrap()
+    };
+    assert!(check(&[]).status.success());
+    let limited = check(&["--metadata-limit", "64"]);
+    assert!(!limited.status.success());
+    let error = String::from_utf8_lossy(&limited.stderr);
+    assert!(
+        error.contains("Inodes") && error.contains("limit of 64 bytes"),
+        "{error}"
+    );
+}
+
+#[test]
 fn build_check_and_extract_reproduce_the_tree() {
     let s = Scratch::new("roundtrip");
     let src = s.path("src");

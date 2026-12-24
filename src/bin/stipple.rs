@@ -86,6 +86,9 @@ struct Located {
     /// suited to the image's block size.
     #[arg(long)]
     cache_budget: Option<usize>,
+    /// Maximum total decoded metadata in bytes, including the dictionary.
+    #[arg(long, value_name = "BYTES")]
+    metadata_limit: Option<u64>,
     /// Map the image instead of reading it, so blocks are taken in place.
     #[cfg(feature = "mmap")]
     #[arg(long)]
@@ -99,6 +102,14 @@ impl Located {
             .len();
         let length = self.length.unwrap_or(size.saturating_sub(self.offset));
 
+        let mut image = self.open_range(length)?;
+        if let Some(limit) = self.metadata_limit {
+            image.set_metadata_limit(limit);
+        }
+        Ok(image)
+    }
+
+    fn open_range(&self, length: u64) -> Result<Image<'static>, String> {
         #[cfg(feature = "mmap")]
         if self.mmap {
             let file = std::fs::File::open(&self.path)

@@ -53,6 +53,20 @@ pub enum Error {
         /// What the digest covers.
         what: &'static str,
     },
+    /// Loading a metadata section would exceed the image's metadata limit.
+    #[cfg(feature = "read")]
+    MetadataLimit {
+        /// Section that exceeded the limit.
+        section: crate::format::SectionKind,
+        /// Size of the section content in bytes.
+        size: u64,
+        /// Whether the size is the declared decoded length.
+        decoded: bool,
+        /// Decoded bytes of earlier sections held by this reader.
+        held: u64,
+        /// Configured metadata limit in bytes.
+        limit: u64,
+    },
     /// A recorded field holds a value the format does not permit.
     Malformed {
         /// What is wrong.
@@ -96,6 +110,20 @@ impl fmt::Display for Error {
                  set TMPDIR to a writable directory with room for the tree"
             ),
             Error::ChecksumMismatch { what } => write!(f, "{what} failed its integrity check"),
+            #[cfg(feature = "read")]
+            Error::MetadataLimit {
+                section,
+                size,
+                decoded,
+                held,
+                limit,
+            } => {
+                let form = if *decoded { "decoded" } else { "stored" };
+                write!(
+                    f,
+                    "{section:?} section has {size} {form} bytes with {held} bytes already held, exceeding the metadata limit of {limit} bytes, which can be raised for a trusted image"
+                )
+            }
             Error::Malformed { detail } => write!(f, "malformed image: {detail}"),
             Error::UnsupportedCodec { missing } => write!(
                 f,

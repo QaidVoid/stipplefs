@@ -188,13 +188,10 @@ pub(crate) fn parse_superblock(
     })
 }
 
-/// Largest metadata section an image accepts unless told otherwise, stored
-/// or decoded.
-///
-/// Sections are built in memory by a writer, so only a corrupt or hostile
-/// image comes near this. A caller reading an image it does not trust should
-/// lower it with [`Image::set_metadata_limit`].
-pub const DEFAULT_METADATA_LIMIT: u64 = 1 << 40;
+/// Default limit of 256 MiB on the total decoded metadata held by a reader.
+/// This bounds metadata loading from untrusted images. Larger images can
+/// opt in to a higher limit with [`Image::set_metadata_limit`].
+pub const DEFAULT_METADATA_LIMIT: u64 = 256 << 20;
 
 /// An opened image, validated as far as its superblock.
 pub struct Image<'a> {
@@ -227,14 +224,11 @@ impl<'a> Image<'a> {
         &self.superblock
     }
 
-    /// Refuse any metadata section larger than `bytes`, as stored or once
-    /// decoded, before allocating for it.
+    /// Limit the total decoded metadata per reader, including the dictionary.
     ///
-    /// The superblock bounds a section only by the image's length, and a
-    /// compressed section declares its own decoded length, so an image from a
-    /// source that is not trusted can otherwise make a reader allocate far
-    /// more than it holds. Such a reader should set a limit close to the
-    /// metadata it expects.
+    /// Each section's stored and decoded sizes must fit in the bytes left
+    /// after earlier sections. Borrowed sections count just like owned ones.
+    /// Reading a single section with [`Image::section_data`] uses the full limit.
     pub fn set_metadata_limit(&mut self, bytes: u64) {
         self.metadata_limit = bytes;
     }
@@ -294,22 +288,37 @@ fn parse_inode_widths(section: &[u8], inode_count: u32) -> Result<InodeWidths> {
     Ok(widths)
 }
 
+fn check_metadata_size(
+    section: SectionKind,
+    size: u64,
+    decoded: bool,
+    held: u64,
+    limit: u64,
+) -> Result<()> {
+    if size > limit - held {
+        return Err(Error::MetadataLimit {
+            section,
+            size,
+            decoded,
+            held,
+            limit,
+        });
+    }
+    Ok(())
+}
+
 /// Expand a metadata section stored as a decoded-length prefix and a zstd
 /// frame. The frame decompresses to exactly the recorded length, or the image
 /// is malformed.
 #[cfg(feature = "zstd")]
-fn expand_section(stored: &[u8], limit: u64) -> Result<Vec<u8>> {
+fn expand_section(stored: &[u8], kind: SectionKind, held: u64, limit: u64) -> Result<Vec<u8>> {
     if stored.len() < 8 {
         return Err(Error::Malformed {
             detail: "a compressed section is too short to hold its decoded length",
         });
     }
     let decoded_length = u64::from_le_bytes(stored[..8].try_into().unwrap());
-    if decoded_length > limit {
-        return Err(Error::Malformed {
-            detail: "a compressed section declares more than the metadata limit",
-        });
-    }
+    check_metadata_size(kind, decoded_length, true, held, limit)?;
     let mut d = zstd::bulk::Decompressor::new()?;
     let out = d
         .decompress(&stored[8..], decoded_length as usize)
@@ -327,7 +336,7 @@ fn expand_section(stored: &[u8], limit: u64) -> Result<Vec<u8>> {
 /// A build without zstd cannot expand a compressed section, so any image
 /// that stores one is refused rather than misread.
 #[cfg(not(feature = "zstd"))]
-fn expand_section(_stored: &[u8], _limit: u64) -> Result<Vec<u8>> {
+fn expand_section(_stored: &[u8], _kind: SectionKind, _held: u64, _limit: u64) -> Result<Vec<u8>> {
     Err(Error::Malformed {
         detail: "the image stores compressed metadata but this build has no zstd support",
     })
@@ -426,6 +435,10 @@ impl<'a> Image<'a> {
     /// image stores the section raw. A section stored compressed is expanded
     /// once here, so every caller sees the same bytes either way.
     pub fn section_data(&self, kind: SectionKind) -> Result<SectionData<'_>> {
+        self.load_section(kind, 0)
+    }
+
+    fn load_section(&self, kind: SectionKind, held: u64) -> Result<SectionData<'_>> {
         let section = self.superblock.section(kind);
         if section.is_absent() {
             return Ok(SectionData::Borrowed(&[]));
@@ -435,11 +448,7 @@ impl<'a> Image<'a> {
                 detail: "a present section is too short to hold its digest",
             });
         }
-        if section.size - 8 > self.metadata_limit {
-            return Err(Error::Malformed {
-                detail: "a metadata section is larger than the metadata limit",
-            });
-        }
+        check_metadata_size(kind, section.size - 8, false, held, self.metadata_limit)?;
         let content_len = (section.size - 8) as usize;
 
         let compressed =
@@ -458,7 +467,12 @@ impl<'a> Image<'a> {
                 if !compressed {
                     return Ok(SectionData::Borrowed(c));
                 }
-                Ok(SectionData::Owned(expand_section(c, self.metadata_limit)?))
+                Ok(SectionData::Owned(expand_section(
+                    c,
+                    kind,
+                    held,
+                    self.metadata_limit,
+                )?))
             }
             None => {
                 // The digest follows the content, so one call fetches both,
@@ -475,14 +489,22 @@ impl<'a> Image<'a> {
                 if !compressed {
                     return Ok(SectionData::Owned(c));
                 }
-                Ok(SectionData::Owned(expand_section(&c, self.metadata_limit)?))
+                Ok(SectionData::Owned(expand_section(
+                    &c,
+                    kind,
+                    held,
+                    self.metadata_limit,
+                )?))
             }
         }
     }
 
     /// Read and validate the block index.
     pub fn block_index(&self) -> Result<BlockIndex<'_>> {
-        let bytes = self.section_data(SectionKind::Blocks)?;
+        self.parse_block_index(self.section_data(SectionKind::Blocks)?)
+    }
+
+    fn parse_block_index<'i>(&self, bytes: SectionData<'i>) -> Result<BlockIndex<'i>> {
         let count = self.superblock.block_count;
         let variable = self.superblock.flags & FLAG_VARIABLE_BLOCKS != 0;
         let entry_size = if variable {
@@ -1460,26 +1482,40 @@ impl<'a> Image<'a> {
     /// digests.
     pub fn reader_with_budget(&self, budget: usize) -> Result<Reader<'_>> {
         crate::cache::check_budget(budget, self.superblock.block_size as usize)?;
-        let inodes = self.section_data(SectionKind::Inodes)?;
+        let mut held = 0;
+        let mut load = |kind| -> Result<SectionData<'_>> {
+            let section = self.load_section(kind, held)?;
+            held += section.len() as u64;
+            Ok(section)
+        };
+        let inodes = load(SectionKind::Inodes)?;
         let widths = parse_inode_widths(&inodes, self.superblock.inode_count)?;
+        let attrs = load(SectionKind::Attributes)?;
+        let xattrs = load(SectionKind::ExtendedAttributes)?;
+        let extents = load(SectionKind::Extents)?;
+        let dirents = load(SectionKind::Dirents)?;
+        let names = load(SectionKind::Names)?;
+        let blocks = self.parse_block_index(load(SectionKind::Blocks)?)?;
+        let dictionary = load(SectionKind::Dictionaries)?;
+        #[cfg(not(feature = "zstd"))]
+        drop(dictionary);
         Ok(Reader {
             superblock: self.superblock,
             region: &self.region,
-            attrs: self.section_data(SectionKind::Attributes)?,
-            xattrs: self.section_data(SectionKind::ExtendedAttributes)?,
+            attrs,
+            xattrs,
             widths,
             inodes,
-            extents: self.section_data(SectionKind::Extents)?,
-            dirents: self.section_data(SectionKind::Dirents)?,
-            names: self.section_data(SectionKind::Names)?,
-            blocks: self.block_index()?,
+            extents,
+            dirents,
+            names,
+            blocks,
             cache: crate::cache::BlockCache::new(budget),
             runs: std::sync::Mutex::new([Run::default(); RUN_SLOTS]),
             metrics: crate::metrics::Metrics::default(),
             #[cfg(feature = "zstd")]
             dictionary: {
-                let d = self.section_data(SectionKind::Dictionaries)?;
-                if d.is_empty() {
+                if dictionary.is_empty() {
                     if self.superblock.codec_mask
                         & (Codec::ZstdDict.bit() | Codec::ZstdDictBcj.bit())
                         != 0
@@ -1490,7 +1526,7 @@ impl<'a> Image<'a> {
                     }
                     None
                 } else {
-                    Some(zstd::dict::DecoderDictionary::copy(&d))
+                    Some(zstd::dict::DecoderDictionary::copy(&dictionary))
                 }
             },
         })
@@ -1499,6 +1535,7 @@ impl<'a> Image<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::tests_support::seal;
     use super::*;
     use crate::format::SectionKind;
     use crate::format::VERSION_MINOR;
@@ -1527,11 +1564,6 @@ mod tests {
         b[blocks + 8..blocks + 16].copy_from_slice(&4096u64.to_le_bytes());
         seal(&mut b);
         b
-    }
-
-    fn seal(b: &mut [u8; SUPERBLOCK_SIZE]) {
-        let d = digest(&b[..Superblock::CHECKSUM_OFFSET]);
-        b[Superblock::CHECKSUM_OFFSET..].copy_from_slice(&d.to_le_bytes());
     }
 
     #[test]
@@ -1835,6 +1867,139 @@ mod image_tests {
     }
 
     #[cfg(feature = "fs")]
+    fn section_file(bytes: &[u8]) -> std::fs::File {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "stipplefs-limit-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        file.write_all(bytes).unwrap();
+        file
+    }
+
+    #[cfg(feature = "fs")]
+    fn check_file_sources(file: std::fs::File, check: impl Fn(Image<'_>)) {
+        let size = file.metadata().unwrap().len();
+        #[cfg(feature = "mmap")]
+        {
+            // SAFETY: the file is unlinked and its only handle does not modify it again.
+            let mapped = unsafe { crate::source::MmapSource::new(&file) }.unwrap();
+            check(Image::new(mapped, 0, size).unwrap());
+        }
+        let source = crate::source::FileSource::new(file).unwrap();
+        check(Image::new(source, 0, size).unwrap());
+    }
+
+    #[cfg(feature = "zstd")]
+    fn check_sources(bytes: &[u8], check: impl Fn(Image<'_>)) {
+        check(Image::new(bytes, 0, bytes.len() as u64).unwrap());
+        #[cfg(feature = "fs")]
+        check_file_sources(section_file(bytes), check);
+    }
+
+    #[cfg(feature = "fs")]
+    #[test]
+    fn oversized_dictionaries_are_refused_under_the_default_limit() {
+        let size = 300u64 << 20;
+        let mut bytes = super::tests_support::Builder::default()
+            .section(SectionKind::Dictionaries, vec![])
+            .build();
+        let entry = 56 + SectionKind::Dictionaries as usize * 16;
+        let length = (4096 + size + 8).next_multiple_of(4096);
+        bytes[entry + 8..entry + 16].copy_from_slice(&(size + 8).to_le_bytes());
+        bytes[16..24].copy_from_slice(&length.to_le_bytes());
+        super::tests_support::seal(&mut bytes);
+        let file = section_file(&bytes);
+        file.set_len(length).unwrap();
+        check_file_sources(file, |img| {
+            for result in [
+                img.section_data(SectionKind::Dictionaries).map(drop),
+                img.reader().map(drop),
+            ] {
+                assert!(
+                    matches!(result, Err(Error::MetadataLimit { section: SectionKind::Dictionaries,
+                    size: n, decoded: false, held: 0, limit }) if n == size && limit == 256 << 20),
+                    "the dictionary must be refused before its content is read"
+                );
+            }
+        });
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn oversized_names_are_refused_under_the_default_limit() {
+        for size in [300u64 << 20, 1 << 40] {
+            let mut stored = size.to_le_bytes().to_vec();
+            stored.extend(zstd::bulk::compress(b"name", 1).unwrap());
+            let bytes = super::tests_support::Builder::default()
+                .section(SectionKind::Names, stored)
+                .flags(FLAG_COMPRESSED_METADATA)
+                .build();
+            check_sources(&bytes, |img| {
+                for result in [
+                    img.section_data(SectionKind::Names).map(drop),
+                    img.reader().map(drop),
+                ] {
+                    let err = result.unwrap_err();
+                    assert!(
+                        matches!(err, Error::MetadataLimit { section: SectionKind::Names,
+                        size: n, decoded: true, held: 0, limit } if n == size && limit == 256 << 20),
+                        "{err}"
+                    );
+                    let message = err.to_string();
+                    for field in [
+                        "Names",
+                        &format!("{size} decoded bytes"),
+                        "0 bytes already held",
+                        "268435456 bytes",
+                    ] {
+                        assert!(message.contains(field), "{message}");
+                    }
+                }
+            });
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn the_metadata_limit_counts_decoded_sections_together() {
+        const MIB: usize = 1 << 20;
+        let data = vec![0; MIB];
+        for last in [SectionKind::Names, SectionKind::Dictionaries] {
+            let builder = super::tests_support::Builder::default()
+                .compressed_section(SectionKind::Attributes, &data)
+                .compressed_section(SectionKind::Dirents, &data);
+            let bytes = if last == SectionKind::Dictionaries {
+                builder.section(last, data.clone())
+            } else {
+                builder.compressed_section(last, &data)
+            }
+            .build();
+            check_sources(&bytes, |mut img| {
+                let total = 3 * MIB as u64;
+                img.set_metadata_limit(total - 1);
+                assert!(img.section_data(last).is_ok());
+                assert!(
+                    matches!(img.reader(), Err(Error::MetadataLimit { section, size, decoded, held, limit })
+                    if section == last && size == MIB as u64 && decoded == last.is_compressible()
+                    && held == 2 * MIB as u64 && limit == total - 1),
+                    "the final section must exceed the remaining limit"
+                );
+                img.set_metadata_limit(total);
+                img.reader().unwrap();
+            });
+        }
+    }
+
+    #[cfg(feature = "fs")]
     #[test]
     fn path_constructors_match_an_explicit_range() {
         let image = valid_image();
@@ -1865,6 +2030,12 @@ mod image_tests {
 mod tests_support {
     use super::*;
     use crate::format::VERSION_MINOR;
+
+    pub fn seal(bytes: &mut [u8]) {
+        let checksum = digest(&bytes[..Superblock::CHECKSUM_OFFSET]);
+        bytes[Superblock::CHECKSUM_OFFSET..SUPERBLOCK_SIZE]
+            .copy_from_slice(&checksum.to_le_bytes());
+    }
 
     /// Lays out a whole image: superblock, 4096-aligned sections each with a
     /// trailing digest, then a data area.

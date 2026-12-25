@@ -1,6 +1,7 @@
 //! Reads stipplefs images: inspection, extraction and mounting.
 
 use clap::{Parser, Subcommand};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use stipplefs::format::FileType;
@@ -51,11 +52,11 @@ enum Command {
         #[command(flatten)]
         image: Located,
         /// Random reads to perform.
-        #[arg(long, default_value_t = 2000)]
-        reads: usize,
+        #[arg(long, default_value = "2000")]
+        reads: NonZeroUsize,
         /// Size of each read in bytes.
-        #[arg(long, default_value_t = 4096)]
-        read_size: usize,
+        #[arg(long, default_value = "4096")]
+        read_size: NonZeroUsize,
         /// Seed, so a run can be repeated exactly.
         #[arg(long, default_value_t = 20260908)]
         seed: u64,
@@ -597,12 +598,18 @@ fn time_reads(
     picks: &[(u32, u64)],
     buf: &mut [u8],
 ) -> Result<(std::time::Duration, Vec<std::time::Duration>, u64), String> {
-    let mut latencies = Vec::with_capacity(picks.len());
+    let mut latencies = Vec::new();
+    latencies
+        .try_reserve_exact(picks.len())
+        .map_err(|e| e.to_string())?;
     let mut got = 0u64;
     let start = std::time::Instant::now();
     for &(ino, offset) in picks {
         let t = std::time::Instant::now();
-        got += reader.read(ino, offset, buf).map_err(|e| e.to_string())? as u64;
+        let n = reader.read(ino, offset, buf).map_err(|e| e.to_string())?;
+        got = got
+            .checked_add(n as u64)
+            .ok_or("benchmark byte count overflow")?;
         latencies.push(t.elapsed());
     }
     Ok((start.elapsed(), latencies, got))
@@ -614,10 +621,43 @@ fn percentile(latencies: &[std::time::Duration], pct: usize) -> f64 {
     let Some(last) = latencies.len().checked_sub(1) else {
         return 0.0;
     };
-    latencies[(latencies.len() * pct / 100).min(last)].as_secs_f64() * 1e6
+    let len = latencies.len();
+    let rank = len / 100 * pct + len % 100 * pct / 100;
+    latencies[rank.min(last)].as_secs_f64() * 1e6
+}
+
+#[cfg(feature = "metrics")]
+fn bench_counters(reader: &Reader<'_>) -> [(&'static str, u64); 13] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let m = reader.metrics();
+    // A pass is reported only if every miss completed successfully.
+    let misses = m.cache_misses.load(Relaxed);
+    [
+        ("cache hits", m.cache_hits.load(Relaxed)),
+        ("cache misses", misses),
+        ("decoded blocks", misses),
+        ("lent blocks", m.lent.load(Relaxed)),
+        ("block fetches", m.block_fetches.load(Relaxed)),
+        ("source calls", m.source_calls.load(Relaxed)),
+        ("resolve ns", m.resolve_ns.load(Relaxed)),
+        ("fetch ns", m.fetch_ns.load(Relaxed)),
+        ("source ns", m.source_ns.load(Relaxed)),
+        ("digest ns", m.digest_ns.load(Relaxed)),
+        ("decode ns", m.decode_ns.load(Relaxed)),
+        ("context ns", m.dctx_ns.load(Relaxed)),
+        ("copy ns", m.copy_ns.load(Relaxed)),
+    ]
+}
+
+fn read_offset(size: u64, read_size: u64, sample: u64) -> u64 {
+    let positions = (size - read_size) / 4096 + 1;
+    (sample % positions) * 4096
 }
 
 fn bench(located: Located, reads: usize, read_size: usize, seed: u64) -> Result<(), String> {
+    (reads as u64)
+        .checked_mul(read_size as u64)
+        .ok_or("benchmark byte count overflow")?;
     let t_open = std::time::Instant::now();
     let image = located.open()?;
     let budget = located
@@ -643,6 +683,9 @@ fn bench(located: Located, reads: usize, read_size: usize, seed: u64) -> Result<
         return Err(format!("no files of at least {read_size} B in the image"));
     }
 
+    // Several directory entries may name the same file.
+    files.sort_unstable();
+    files.dedup();
     let mut state = seed | 1;
     let mut next = move || {
         state ^= state << 13;
@@ -650,41 +693,44 @@ fn bench(located: Located, reads: usize, read_size: usize, seed: u64) -> Result<
         state ^= state << 17;
         state
     };
-    let picks: Vec<(u32, u64)> = (0..reads)
-        .map(|_| {
-            let (ino, size) = files[(next() % files.len() as u64) as usize];
-            (ino, (next() % (size - read_size as u64).max(1)) & !4095)
-        })
-        .collect();
+    let mut picks = Vec::new();
+    picks.try_reserve_exact(reads).map_err(|e| e.to_string())?;
+    for _ in 0..reads {
+        let (ino, size) = files[(next() % files.len() as u64) as usize];
+        picks.push((ino, read_offset(size, read_size as u64, next())));
+    }
 
-    let mut buf = vec![0u8; read_size];
-    // The same reads twice: first against an empty cache, then a full one.
-    let (cold_elapsed, mut cold, got) = time_reads(&reader, &picks, &mut buf)?;
-    let first_read = cold.first().copied().unwrap_or_default();
-    let (warm_elapsed, mut warm, _) = time_reads(&reader, &picks, &mut buf)?;
-    cold.sort();
-    warm.sort();
-
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(read_size)
+        .map_err(|e| e.to_string())?;
+    buf.resize(read_size, 0);
     println!("files eligible {}", files.len());
     println!("reads          {reads} (size {read_size} B)");
-    println!("bytes          {got}");
     println!("open time      {:.3} ms", open_elapsed.as_secs_f64() * 1e3);
-    println!("first read     {:.3} ms", first_read.as_secs_f64() * 1e3);
-    for (label, elapsed, latencies) in
-        [("cold", cold_elapsed, &cold), ("warm", warm_elapsed, &warm)]
-    {
+    for label in ["first", "repeat"] {
+        #[cfg(feature = "metrics")]
+        let before = bench_counters(&reader);
+        let (elapsed, mut latencies, got) = time_reads(&reader, &picks, &mut buf)?;
+        if label == "first" {
+            println!("bytes          {got}");
+            println!("first read     {:.3} ms", latencies[0].as_secs_f64() * 1e3);
+        }
+        latencies.sort_unstable();
         println!(
-            "{label} elapsed   {:.3} s ({:.1} reads/s)",
+            "{label} elapsed   {:.6} s ({:.1} reads/s)",
             elapsed.as_secs_f64(),
             reads as f64 / elapsed.as_secs_f64()
         );
         for pct in [50, 90, 99] {
-            println!("{label} p{pct}       {:.1} us", percentile(latencies, pct));
+            println!("{label} p{pct}       {:.1} us", percentile(&latencies, pct));
         }
-    }
-    if cfg!(feature = "metrics") {
-        println!();
-        print!("{}", reader.metrics().report());
+        #[cfg(feature = "metrics")]
+        for ((name, after), (_, start)) in bench_counters(&reader).into_iter().zip(before) {
+            let delta = after
+                .checked_sub(start)
+                .ok_or("benchmark counter overflow")?;
+            println!("{label} {name} {delta}");
+        }
     }
     Ok(())
 }
@@ -712,7 +758,7 @@ fn main() -> ExitCode {
             reads,
             read_size,
             seed,
-        } => bench(image, reads, read_size, seed),
+        } => bench(image, reads.get(), read_size.get(), seed),
         #[cfg(feature = "mount")]
         Command::Mount {
             image,
@@ -742,6 +788,38 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("stipple: {message}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_aligned_read_is_equally_likely() {
+        for (size, positions) in [
+            (4096, 1),
+            (4097, 1),
+            (8191, 1),
+            (8192, 2),
+            (10_000, 2),
+            (12_288, 3),
+            (12_289, 3),
+        ] {
+            let mut counts = vec![0usize; positions];
+            for sample in 0..10_000 {
+                let offset = read_offset(size, 4096, sample);
+                assert_eq!(offset % 4096, 0);
+                assert!(offset + 4096 <= size);
+                counts[usize::try_from(offset / 4096).unwrap()] += 1;
+            }
+            for count in &counts {
+                assert!(
+                    count.abs_diff(10_000 / positions) <= 1,
+                    "size {size}: {counts:?}"
+                );
+            }
         }
     }
 }

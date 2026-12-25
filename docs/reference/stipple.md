@@ -65,10 +65,14 @@ Checks the entire directory tree before writing into `DESTINATION`, even when ex
 stipple bench <PATH>
 ```
 
-Checks the directory tree first and refuses the same invalid trees as `stipple check` and `stipple extract`. Picks random reads across the image's files and times them through the library, once from a cold cache and once again warm. Reports how long the image took to open and to serve its first read, then the throughput and the 50th, 90th and 99th percentile latency of each pass.
+Checks the directory tree first and refuses the same invalid trees as `stipple check` and `stipple extract`. Each read picks a regular file uniformly among those large enough for the requested read. Hard links to the same file count once. Within that file every 4,096-byte aligned offset where a full read fits is equally likely. This gives a small eligible file the same weight as a large one.
+
+The `first` and `repeat` passes issue the same reads in the same order through the library. The system may already hold image data, and the block cache may evict blocks between reads. The labels describe the order only.
+
+`open time` and `first read` are in milliseconds. Each pass reports `elapsed` in seconds with its rate in reads/s, then `p50`, `p90` and `p99` latencies in microseconds (`us`). With the `metrics` feature each pass also reports cache hits, cache misses, decoded blocks and phase times in nanoseconds (`ns`).
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--reads <N>` | `2000` | Random reads to perform. |
-| `--read-size <BYTES>` | `4096` | Size of each read. |
+| `--reads <N>` | `2000` | Reads per pass. Must be positive. |
+| `--read-size <BYTES>` | `4096` | Size of each read. Must be positive. |
 | `--seed <N>` | `20260908` | Seed, so a run can be repeated exactly. |

@@ -950,3 +950,58 @@ fn a_chunk_size_outside_the_range_is_refused_by_name() {
         assert!(built.status.success(), "chunk size {size} was refused");
     }
 }
+
+#[test]
+fn bench_refuses_empty_workloads() {
+    for option in ["--reads", "--read-size"] {
+        let output = Command::new(ST)
+            .args(["bench", "unused", option, "0"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(option));
+    }
+}
+
+#[test]
+fn bench_reports_both_passes_when_the_cache_holds_one_block() {
+    let s = Scratch::new("bench-cache");
+    let src = s.path("src");
+    std::fs::create_dir(&src).unwrap();
+    let input = src.join("input");
+    let data: Vec<_> = (0..16u8).flat_map(|b| [b; 4096]).collect();
+    std::fs::write(&input, data).unwrap();
+    std::fs::hard_link(&input, src.join("alias")).unwrap();
+    let image = s.path("image");
+    assert!(
+        build_image(&src, &image, &["--no-compress"])
+            .status
+            .success()
+    );
+    let out = Command::new(ST)
+        .arg("bench")
+        .arg(image)
+        .args(["--reads", "64", "--cache-budget", "4096"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    for pass in ["first", "repeat"] {
+        for field in ["elapsed", "p50", "p90", "p99"] {
+            assert!(text.contains(&format!("{pass} {field} ")), "{text}");
+        }
+        let decoded = text
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{pass} decoded blocks ")));
+        if cfg!(feature = "metrics") {
+            assert!(decoded.unwrap().trim().parse::<u64>().unwrap() > 0);
+        } else {
+            assert!(decoded.is_none());
+        }
+    }
+    assert!(text.contains("files eligible 1\n"), "{text}");
+}

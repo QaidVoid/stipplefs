@@ -6,7 +6,13 @@ on:
       - main
 
 jobs:
+  check:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/check.yaml
+
   release-plz-release:
+    needs: check
     name: Release-plz release
     if: ${{ github.repository_owner == 'QaidVoid' }}
     runs-on: ubuntu-latest

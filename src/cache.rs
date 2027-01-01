@@ -84,8 +84,7 @@ impl BlockCache {
         self.budget
     }
 
-    /// How many blocks this cache has decoded, so a caller can tell a hit
-    /// from a miss without the cache knowing what a metric is.
+    /// Number of decodes started across all callers, including failed attempts.
     pub fn decodes(&self) -> u64 {
         self.decodes.load(Ordering::Relaxed)
     }

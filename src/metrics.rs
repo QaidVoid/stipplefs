@@ -19,9 +19,9 @@ pub struct Metrics {
     pub block_fetches: AtomicU64,
     /// Blocks borrowed from the source without any copy or decode.
     pub lent: AtomicU64,
-    /// Blocks already present in the cache.
+    /// Fetches served from the cache, including after waiting for a decode.
     pub cache_hits: AtomicU64,
-    /// Blocks that had to be fetched and decoded.
+    /// Fetches that started a decode, including unsuccessful attempts.
     pub cache_misses: AtomicU64,
     /// Calls to the byte source.
     pub source_calls: AtomicU64,

@@ -1316,18 +1316,21 @@ impl<'i> Reader<'i> {
             }
         }
 
-        let before = self.cache.decodes();
+        let mut decoded = false;
+        #[cfg(all(test, feature = "metrics"))]
+        metric_tests::before_fetch();
         let bytes = self.phase(
             |m| &m.fetch_ns,
             || {
-                self.cache
-                    .get_or_decode(index, streaming, || self.decode(e))
+                self.cache.get_or_decode(index, streaming, || {
+                    decoded = true;
+                    self.note(|m| &m.cache_misses);
+                    self.decode(e)
+                })
             },
         )?;
-        if self.cache.decodes() == before {
+        if !decoded {
             self.note(|m| &m.cache_hits);
-        } else {
-            self.note(|m| &m.cache_misses);
         }
         Ok(Block::Cached(bytes))
     }
@@ -4418,5 +4421,109 @@ mod version_tests {
             text.contains(&format!("1.{MIN_VERSION_MINOR}")),
             "message should name ours: {text}"
         );
+    }
+}
+
+#[cfg(all(test, feature = "metrics"))]
+mod metric_tests {
+    use super::read_tests::fs;
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::{Duration, Instant};
+
+    const LIMIT: Duration = Duration::from_secs(5);
+    type Pause = (Sender<()>, Receiver<()>);
+
+    thread_local! {
+        static BEFORE_FETCH: Cell<Option<Pause>> = const { Cell::new(None) };
+        static IN_SOURCE: Cell<Option<Pause>> = const { Cell::new(None) };
+    }
+
+    fn pause(pair: Option<Pause>) {
+        if let Some((ready, resume)) = pair {
+            ready.send(()).unwrap();
+            resume.recv_timeout(LIMIT).unwrap();
+        }
+    }
+
+    pub(super) fn before_fetch() {
+        pause(BEFORE_FETCH.take());
+    }
+
+    struct CopySource(Vec<u8>);
+
+    impl ByteSource for CopySource {
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            pause(IN_SOURCE.take());
+            self.0.read_at(offset, buf)
+        }
+    }
+
+    fn copied_reader() -> Reader<'static> {
+        let bytes = fs().build();
+        let size = bytes.len() as u64;
+        Image::new(CopySource(bytes), 0, size)
+            .unwrap()
+            .into_reader(8192)
+            .unwrap()
+    }
+
+    fn counts(r: &Reader<'_>) -> (u64, u64) {
+        (
+            r.metrics().cache_hits.load(Relaxed),
+            r.metrics().cache_misses.load(Relaxed),
+        )
+    }
+
+    #[test]
+    fn a_hit_remains_a_hit_during_an_unrelated_decode() {
+        let r = &copied_reader();
+        r.block_bytes(0).unwrap();
+        let (hits, misses) = counts(r);
+        std::thread::scope(|scope| {
+            let (ready, paused) = channel();
+            let (resume, go) = channel();
+            scope.spawn(move || {
+                BEFORE_FETCH.set(Some((ready, go)));
+                assert_eq!(r.read(1, 0, &mut [0; 1]).unwrap(), 1);
+            });
+            paused.recv_timeout(LIMIT).unwrap();
+            r.block_bytes(1).unwrap();
+            resume.send(()).unwrap();
+        });
+        let (after_hits, after_misses) = counts(r);
+        assert_eq!((after_hits - hits, after_misses - misses), (1, 1));
+    }
+
+    #[test]
+    fn overlapping_reads_of_one_missing_block_count_one_decode_and_one_hit() {
+        let r = &copied_reader();
+        std::thread::scope(|scope| {
+            let (ready, paused) = channel();
+            let (resume, go) = channel();
+            scope.spawn(move || {
+                IN_SOURCE.set(Some((ready, go)));
+                assert_eq!(r.read(1, 0, &mut [0; 1]).unwrap(), 1);
+            });
+            paused.recv_timeout(LIMIT).unwrap();
+            scope.spawn(|| assert_eq!(r.read(1, 0, &mut [0; 1]).unwrap(), 1));
+            let start = Instant::now();
+            while r.metrics().block_fetches.load(Relaxed) < 2 {
+                assert!(
+                    start.elapsed() < LIMIT,
+                    "second reader failed to reach the block"
+                );
+                std::thread::yield_now();
+            }
+            resume.send(()).unwrap();
+        });
+        assert_eq!(counts(r), (1, 1));
+        assert_eq!(r.cache.decodes(), 1);
     }
 }

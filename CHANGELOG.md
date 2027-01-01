@@ -1,4 +1,38 @@
 
+## [0.3.0](https://github.com/QaidVoid/stipplefs/compare/v0.2.0...v0.3.0) - 2027-01-01
+
+### ⛰️  Features
+
+- *(read)* Count the bytes each cache miss decodes - ([cc53394](https://github.com/QaidVoid/stipplefs/commit/cc5339476aa795d529b459020d2147e4740eafc0))
+- *(read)* Let a reader own its image - ([d3c25f0](https://github.com/QaidVoid/stipplefs/commit/d3c25f07fd385e847afe1690e47784b95b095a37))
+
+### 🐛 Bug Fixes
+
+- *(bench)* [**breaking**] Sample aligned reads evenly and label both passes - ([384cad8](https://github.com/QaidVoid/stipplefs/commit/384cad84089f9cd7adc67f0ff866cee19d746589))
+- *(cli)* [**breaking**] Check the tree before extracting or reading it - ([902d783](https://github.com/QaidVoid/stipplefs/commit/902d78357ab93a32400aadff20b3b7c801edf979))
+- *(read)* Count cache hits and misses by who decoded - ([c5454fe](https://github.com/QaidVoid/stipplefs/commit/c5454fe06f086c7a3fb42f20a4e083ef2a171a6f))
+- *(read)* [**breaking**] Refuse blocks that do not fit their stream - ([91aa98a](https://github.com/QaidVoid/stipplefs/commit/91aa98a760e1578e612dad4fdb8c8fac80d08fd2))
+- *(read)* [**breaking**] Refuse numbers that leave the image's bounds - ([5658067](https://github.com/QaidVoid/stipplefs/commit/5658067c52b81bb8c9c577acf861858367dce20c))
+- *(read)* Return an error for an unusable dictionary - ([4a9dbfb](https://github.com/QaidVoid/stipplefs/commit/4a9dbfbebdedb9bfb1934c41a4a9e3696d120dfd))
+- *(read)* [**breaking**] Refuse an extent count its table cannot hold - ([65a0b0f](https://github.com/QaidVoid/stipplefs/commit/65a0b0f750f1c2c0234836c6c5a653b303c81792))
+- *(read)* [**breaking**] Limit all metadata a reader holds to 256 MiB - ([b0532fd](https://github.com/QaidVoid/stipplefs/commit/b0532fde8a7cccf893b8a0b0fee6912f92f818c7))
+- *(read)* [**breaking**] Refuse unsafe names, unsorted entries and cycles - ([5baf2a1](https://github.com/QaidVoid/stipplefs/commit/5baf2a1b0c0e3cb453d9449789585e9b5ce99d92))
+- *(write)* Split an extent that would outgrow its 32-bit length - ([fc3d7c2](https://github.com/QaidVoid/stipplefs/commit/fc3d7c24ec3624b5f2439e4125a8a57b544bc328))
+- *(write)* [**breaking**] Refuse dot components in builder paths - ([d98eb7e](https://github.com/QaidVoid/stipplefs/commit/d98eb7e7bc28bbe2b848c3a7d36406f232d4ff4f))
+
+### ⚡ Performance
+
+- *(read)* Check a file's extents once per reader - ([666074a](https://github.com/QaidVoid/stipplefs/commit/666074a9917047917ecda166a6ef5434e8d04be0))
+
+### 🧪 Testing
+
+- *(mount)* Fail on startup errors and verify warming - ([6b3e9ee](https://github.com/QaidVoid/stipplefs/commit/6b3e9ee50ac34011f06f1ebb2e3d404c26ffb544))
+
+### ⚙️ Miscellaneous Tasks
+
+- Gate releases and separate build and publish permissions - ([d5ad794](https://github.com/QaidVoid/stipplefs/commit/d5ad7942357300a60a4475569052b63d3834d52b))
+- Add AGENTS.md - ([2e7afaa](https://github.com/QaidVoid/stipplefs/commit/2e7afaae0aff680a7c8f8f6b904acebed76af77d))
+
 ## [0.2.0](https://github.com/QaidVoid/stipplefs/compare/v0.1.0...v0.2.0) - 2026-10-28
 
 ### ⛰️  Features

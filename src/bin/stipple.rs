@@ -627,12 +627,15 @@ fn percentile(latencies: &[std::time::Duration], pct: usize) -> f64 {
 }
 
 #[cfg(feature = "metrics")]
-fn bench_counters(reader: &Reader<'_>) -> [(&'static str, u64); 13] {
+fn bench_counters(reader: &Reader<'_>) -> [(&'static str, u64); 16] {
     use std::sync::atomic::Ordering::Relaxed;
     let m = reader.metrics();
     // A pass is reported only if every miss completed successfully.
     let misses = m.cache_misses.load(Relaxed);
     [
+        ("useful bytes", m.read_bytes.load(Relaxed)),
+        ("source bytes", m.source_bytes.load(Relaxed)),
+        ("decoded bytes", reader.decoded_bytes()),
         ("cache hits", m.cache_hits.load(Relaxed)),
         ("cache misses", misses),
         ("decoded blocks", misses),

@@ -729,6 +729,8 @@ pub struct Reader<'i> {
     cache: crate::cache::BlockCache,
     runs: std::sync::Mutex<[Run; RUN_SLOTS]>,
     metrics: crate::metrics::Metrics,
+    #[cfg(feature = "metrics")]
+    decoded_bytes: AtomicU64,
     #[cfg(feature = "zstd")]
     dictionary: Option<zstd::zstd_safe::DDict<'static>>,
 }
@@ -1218,6 +1220,15 @@ impl<'i> Reader<'i> {
         &self.metrics
     }
 
+    /// Total bytes materialised by successful cache misses.
+    ///
+    /// Counts each whole decoded block, including a stored block copied into
+    /// the cache. Cache hits and blocks lent by the source contribute nothing.
+    #[cfg(feature = "metrics")]
+    pub fn decoded_bytes(&self) -> u64 {
+        self.decoded_bytes.load(Ordering::Relaxed)
+    }
+
     #[inline]
     fn note(&self, _pick: fn(&crate::metrics::Metrics) -> &std::sync::atomic::AtomicU64) {
         #[cfg(feature = "metrics")]
@@ -1325,7 +1336,11 @@ impl<'i> Reader<'i> {
                 self.cache.get_or_decode(index, streaming, || {
                     decoded = true;
                     self.note(|m| &m.cache_misses);
-                    self.decode(e)
+                    let bytes = self.decode(e)?;
+                    #[cfg(feature = "metrics")]
+                    self.decoded_bytes
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    Ok(bytes)
                 })
             },
         )?;
@@ -1620,6 +1635,8 @@ impl<'a> Image<'a> {
             cache: crate::cache::BlockCache::new(budget),
             runs: std::sync::Mutex::new([Run::default(); RUN_SLOTS]),
             metrics: crate::metrics::Metrics::default(),
+            #[cfg(feature = "metrics")]
+            decoded_bytes: AtomicU64::new(0),
             #[cfg(feature = "zstd")]
             dictionary: {
                 if dictionary.is_empty() {
@@ -2682,13 +2699,22 @@ mod tests_support {
 
     impl Fs {
         pub fn build(&self) -> Vec<u8> {
+            self.build_with_index(false)
+        }
+
+        pub fn build_with_index(&self, variable: bool) -> Vec<u8> {
             let bs = self.block_size as usize;
             let blocks: Vec<&[u8]> = self.stream.chunks(bs).collect();
 
             let (inodes, attributes) = enc_inodes(&self.inodes);
             let dirents: Vec<u8> = self.dirents.iter().flat_map(enc_dirent).collect();
             let extents: Vec<u8> = self.extents.iter().flat_map(enc_extent).collect();
-            let block_section_len = blocks.len() * BLOCK_ENTRY_SIZE;
+            let block_section_len = blocks.len()
+                * if variable {
+                    BLOCK_ENTRY_SIZE_VARIABLE
+                } else {
+                    BLOCK_ENTRY_SIZE
+                };
 
             // An empty section is absent, so it occupies no space at all.
             let present: Vec<(SectionKind, Vec<u8>)> = [
@@ -2741,6 +2767,9 @@ mod tests_support {
                     raw.len() as u32,
                     self.codec,
                 ));
+                if variable {
+                    block_index.extend(digest(enc).to_le_bytes());
+                }
                 at += enc.len() as u64 + 8;
             }
 
@@ -2754,6 +2783,9 @@ mod tests_support {
                 .block_count(blocks.len() as u32)
                 .codec_mask(Codec::Stored.bit() | self.codec.bit())
                 .with_data(data);
+            if variable {
+                builder.flags |= FLAG_VARIABLE_BLOCKS;
+            }
             builder.block_size = self.block_size;
             builder.stream_length = self.stream.len() as u64;
             builder.inode_count = self.inodes.len() as u32;
@@ -4525,5 +4557,71 @@ mod metric_tests {
         });
         assert_eq!(counts(r), (1, 1));
         assert_eq!(r.cache.decodes(), 1);
+    }
+
+    #[cfg(feature = "zstd")]
+    fn compressed_reader(block_size: u32, length: usize) -> Reader<'static> {
+        let mut image = fs();
+        image.codec = Codec::Zstd;
+        image.stream = vec![42; length];
+        image.inodes[1].size = length as u64;
+        image.block_size = block_size;
+        let bytes = image.build_with_index(true);
+        let size = bytes.len() as u64;
+        Image::new(bytes, 0, size)
+            .unwrap()
+            .into_reader(length)
+            .unwrap()
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn a_repeated_small_read_decodes_a_large_block_once() {
+        let r = compressed_reader(1 << 20, 1 << 20);
+        let stored = u64::from(r.blocks().get(0).unwrap().stored_length);
+        assert!(stored < 1 << 20);
+        for pass in 1..=2 {
+            let mut buf = [0; 4096];
+            assert_eq!(r.read(1, 0, &mut buf).unwrap(), buf.len());
+            assert_eq!(buf, [42; 4096]);
+            assert_eq!(r.metrics().read_bytes.load(Relaxed), pass * 4096);
+            assert_eq!(r.metrics().source_bytes.load(Relaxed), stored + 8);
+            assert_eq!(r.decoded_bytes(), 1 << 20);
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn crossing_unequal_blocks_charges_both_decoded_lengths() {
+        let r = compressed_reader(128 << 10, 192 << 10);
+        let mut buf = [0; 4096];
+        assert_eq!(r.read(1, (128 << 10) - 2048, &mut buf).unwrap(), buf.len());
+        assert_eq!(r.metrics().read_bytes.load(Relaxed), 4096);
+        assert_eq!(r.decoded_bytes(), 192 << 10);
+        assert_eq!(counts(&r), (0, 2));
+    }
+
+    #[test]
+    fn borrowing_a_stored_block_only_counts_returned_bytes() {
+        let mut f = fs();
+        f.inodes[1].size = 4096;
+        let bytes = f.build();
+        let img = Image::new(bytes.as_slice(), 0, bytes.len() as u64).unwrap();
+        let r = img.reader().unwrap();
+        assert_eq!(r.read(1, 0, &mut [0; 4096]).unwrap(), 4096);
+        assert_eq!(r.metrics().read_bytes.load(Relaxed), 4096);
+        assert_eq!(r.metrics().lent.load(Relaxed), 1);
+        assert_eq!(counts(&r), (0, 0));
+        assert_eq!(r.metrics().source_bytes.load(Relaxed), 0);
+        assert_eq!(r.decoded_bytes(), 0);
+    }
+
+    #[test]
+    fn copying_a_stored_block_charges_the_whole_block_for_a_short_read() {
+        let r = copied_reader();
+        assert_eq!(r.read(1, 99, &mut [0; 4096]).unwrap(), 1);
+        assert_eq!(r.metrics().read_bytes.load(Relaxed), 1);
+        assert_eq!(r.metrics().source_bytes.load(Relaxed), 4104);
+        assert_eq!(r.decoded_bytes(), 4096);
     }
 }

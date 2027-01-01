@@ -6,6 +6,7 @@ import re
 PASSES = ("first", "repeat")
 TIMINGS = ("elapsed_s", "rate", "p50_us", "p90_us", "p99_us")
 COUNTERS = (
+    "useful bytes", "source bytes", "decoded bytes",
     "cache hits", "cache misses", "decoded blocks", "lent blocks",
     "block fetches", "source calls", "resolve ns", "fetch ns", "source ns",
     "digest ns", "decode ns", "context ns", "copy ns",

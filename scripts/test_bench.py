@@ -31,6 +31,19 @@ class BenchOutput(unittest.TestCase):
         self.assertEqual(row["first_64k_cache_hits"], 0)
         self.assertEqual(row["repeat_64k_cache_hits"], 89)
 
+    def test_byte_counts_stay_apart_by_kind_and_pass(self):
+        counts = {
+            "first useful bytes": 4096, "first source bytes": 300, "first decoded bytes": 1048576,
+            "repeat useful bytes": 4096, "repeat source bytes": 0, "repeat decoded bytes": 0,
+        }
+        lines = "".join(f"{label} {value}\n" for label, value in counts.items())
+        row = bench_columns(parse_bench(0, SAMPLE + lines, ""), parse_bench(0, SAMPLE, ""))
+        for label, value in counts.items():
+            stage, name = label.split(" ", 1)
+            column = f"{{}}_{name.replace(' ', '_')}"
+            self.assertEqual(row[column.format(f"{stage}_4k")], value)
+            self.assertIsNone(row[column.format(f"{stage}_64k")])
+
     def test_incomplete_or_ambiguous_timings_are_rejected(self):
         for sample in (
             SAMPLE.replace("first elapsed", "cold elapsed"),

@@ -69,7 +69,11 @@ Checks the directory tree first and refuses the same invalid trees as `stipple c
 
 The `first` and `repeat` passes issue the same reads in the same order through the library. The system may already hold image data, and the block cache may evict blocks between reads. The labels describe the order only.
 
-`open time` and `first read` are in milliseconds. Each pass reports `elapsed` in seconds with its rate in reads/s, then `p50`, `p90` and `p99` latencies in microseconds (`us`). With the `metrics` feature each pass also reports cache hits, cache misses, decoded blocks and phase times in nanoseconds (`ns`).
+`open time` and `first read` are in milliseconds. Each pass reports `elapsed` in seconds with its rate in reads/s, then `p50`, `p90` and `p99` latencies in microseconds (`us`). With the `metrics` feature each pass also reports cache hits, cache misses, decoded blocks, phase times in nanoseconds (`ns`) and three byte counts:
+
+- `useful bytes` are the bytes the reads returned.
+- `source bytes` are the stored bytes fetched from the image to decode blocks, with each block's 8-byte digest.
+- `decoded bytes` are the full lengths of the blocks that were decoded or copied into the cache. Cache hits add nothing.
 
 | Option | Default | Meaning |
 |---|---|---|

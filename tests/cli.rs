@@ -1005,3 +1005,40 @@ fn bench_reports_both_passes_when_the_cache_holds_one_block() {
     }
     assert!(text.contains("files eligible 1\n"), "{text}");
 }
+
+#[cfg(feature = "metrics")]
+#[test]
+fn bench_charges_source_and_decoded_bytes_only_on_the_first_miss() {
+    let s = Scratch::new("bench-bytes");
+    let src = s.path("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("input"), [7; 4096]).unwrap();
+    let image = s.path("image");
+    assert!(
+        build_image(&src, &image, &["--no-compress"])
+            .status
+            .success()
+    );
+    let out = Command::new(ST)
+        .arg("bench")
+        .arg(image)
+        .args(["--reads", "1", "--read-size", "16"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    for line in [
+        "first useful bytes 16",
+        "first source bytes 4104",
+        "first decoded bytes 4096",
+        "repeat useful bytes 16",
+        "repeat source bytes 0",
+        "repeat decoded bytes 0",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{text}");
+    }
+}

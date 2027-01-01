@@ -938,12 +938,7 @@ impl Builder {
                     at
                 }
             };
-            match runs.last_mut() {
-                Some(last) if last.0 + last.2 as u64 == at => {
-                    last.2 += len as u32;
-                }
-                _ => runs.push((at, file_offset, len as u32)),
-            }
+            extend_runs(&mut runs, at, file_offset, len as u32);
             file_offset += len as u64;
         }
         if own_blocks && appended && plan.stream.len > plan.cuts.last().copied().unwrap_or(0) {
@@ -1942,4 +1937,52 @@ fn encode_xattrs(sets: &[XattrSet]) -> Vec<u8> {
     out.extend_from_slice(&pairs);
     out.extend_from_slice(&pool);
     out
+}
+
+/// Record that the `len` bytes of a file at `file_offset` sit at `at` in the
+/// stream, growing the last run when they follow it there.
+///
+/// An extent stores its length in 32 bits, so a run that would outgrow that
+/// continues as a new one.
+fn extend_runs(runs: &mut Vec<(u64, u64, u32)>, at: u64, file_offset: u64, len: u32) {
+    if let Some((start, _, length)) = runs.last_mut()
+        && *start + u64::from(*length) == at
+        && let Some(grown) = length.checked_add(len)
+    {
+        *length = grown;
+        return;
+    }
+    runs.push((at, file_offset, len));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extend_runs;
+
+    #[test]
+    fn a_run_stops_growing_at_the_longest_extent_the_format_holds() {
+        let mut runs = Vec::new();
+        extend_runs(&mut runs, 10, 0, u32::MAX - 5);
+        extend_runs(
+            &mut runs,
+            10 + u64::from(u32::MAX - 5),
+            (u32::MAX - 5).into(),
+            5,
+        );
+        assert_eq!(runs, [(10, 0, u32::MAX)]);
+
+        let end = u64::from(u32::MAX);
+        extend_runs(&mut runs, 10 + end, end, 1);
+        extend_runs(&mut runs, 11 + end, end + 1, 7);
+        assert_eq!(runs, [(10, 0, u32::MAX), (10 + end, end, 8)]);
+    }
+
+    #[test]
+    fn pieces_apart_in_the_stream_stay_separate_runs() {
+        let mut runs = Vec::new();
+        extend_runs(&mut runs, 100, 0, 10);
+        extend_runs(&mut runs, 50, 10, 10);
+        extend_runs(&mut runs, 61, 20, 10);
+        assert_eq!(runs, [(100, 0, 10), (50, 10, 10), (61, 20, 10)]);
+    }
 }
